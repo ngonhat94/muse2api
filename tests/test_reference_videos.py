@@ -61,7 +61,9 @@ class ReferenceVideosTest(unittest.TestCase):
         from unittest.mock import patch
         source = self.root/'http.mp4'
         subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
-                        'color=green:s=160x90:r=10:d=2', '-threads', '1', str(source)], check=True)
+                        'color=black:s=160x90:r=30:d=2', '-vf',
+                        "drawbox=color=white:t=fill:enable='eq(n,0)+eq(n,59)'",
+                        '-threads', '1', str(source)], check=True)
         projects = ProjectService(self.root/'http-projects.json')
         service = ReferenceService(projects, app.store, self.root/'scratch')
         identity = {'id': 'alice', 'key_version': 1}
@@ -82,7 +84,7 @@ class ReferenceVideosTest(unittest.TestCase):
                 thread.join(10)
             job = client.get('/v1/reference-videos/'+job['id']).json()
             self.assertEqual(job['status'], 'completed', job)
-            self.assertEqual(len(job['shots']), 1)
+            self.assertEqual([(s['start'], s['end']) for s in job['shots']], [(0, 2)])
             self.assertNotIn('owner_id', job)
             thumb = client.get(job['shots'][0]['thumbnail_path'])
             self.assertEqual(thumb.status_code, 200)
@@ -249,6 +251,21 @@ class ReferenceVideosTest(unittest.TestCase):
         with self.assertRaises(HTTPException) as conflict:
             p.receipt('alice', results[0], 'render', dict(revision=1, request_id=request['request_id']))
         self.assertEqual(conflict.exception.status_code, 409)
+
+    def test_edge_fragments_preserve_timeline_and_import_limits(self):
+        from reference_videos import shot_boundaries
+        for points, duration, expected in [
+            ([0.03, 0.2, 4, 7.97], 8, [0, 4, 8]),
+            ([1, 2, 2.1, 3], 4, [0, 1, 2, 2.1, 3, 4]),
+            ([0.03], 0.5, [0, 0.5]),
+            ([0.03], 15, [0, 15]),
+            ([0.5], 15.5, [0, 0.5, 15.5]),
+            ([15], 15.5, [0, 15, 15.5]),
+        ]:
+            with self.subTest(points=points, duration=duration):
+                self.assertEqual(shot_boundaries(points, duration), expected)
+        with self.assertRaisesRegex(ValueError, 'Too many shots'):
+            shot_boundaries([i / 200 for i in range(1, 121)], 2)
 
     def test_real_ffmpeg_cut_and_midpoint_keyframes(self):
         from reference_videos import extract_video

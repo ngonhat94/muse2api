@@ -20,6 +20,18 @@ def extraction_capability():
         raise HTTPException(503, 'Reference extraction requires ffmpeg and ffprobe on PATH')
 
 
+def shot_boundaries(points, duration):
+    boundaries = [0.0] + sorted(set(p for p in points if 0 < p < duration)) + [duration]
+    if len(boundaries) - 1 > 120:
+        raise ValueError('Too many shots')
+    # Fold short edge fragments only when the resulting scene fits the editor.
+    while len(boundaries) > 2 and boundaries[1] < 1 and boundaries[2] <= 15:
+        del boundaries[1]
+    while len(boundaries) > 2 and duration - boundaries[-2] < 1 and duration - boundaries[-3] <= 15:
+        del boundaries[-2]
+    return boundaries
+
+
 def extract_video(source, directory, stage):
     extraction_capability()
     deadline = time.monotonic() + 240
@@ -54,9 +66,7 @@ def extract_video(source, directory, stage):
     raw = run(common + ['-vf', "scale=320:320:force_original_aspect_ratio=decrease,select=gt(scene\\,0.30),metadata=print:file='pipe\\:1'",
                         '-t', '120', '-frames:v', '121', '-f', 'null', '-'], True, budget=120)
     points = [float(v) for v in re.findall(rb'pts_time:([0-9.]+)', raw)]
-    boundaries = [0.0] + sorted(set(p for p in points if 0 < p < duration)) + [duration]
-    if len(boundaries) - 1 > 120:
-        raise ValueError('Too many shots')
+    boundaries = shot_boundaries(points, duration)
     stage('thumbnails')
     shots = []
     for order, (start, end) in enumerate(zip(boundaries, boundaries[1:])):
