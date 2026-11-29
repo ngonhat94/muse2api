@@ -240,9 +240,11 @@ class ReferenceService:
             if job['status'] != 'completed':
                 raise HTTPException(409, 'Reference video is not completed')
             shots = [s for s in job['shots'] if s['id'] in ids]
-            durations = [int(math.floor(s['duration'] + 0.5)) for s in shots]
-            if len(shots) != len(ids) or any(not 1 <= s['duration'] <= 15 for s in shots) or sum(s['duration'] for s in shots) > 120 or sum(durations) > 120:
-                raise HTTPException(422, 'Selected shots require 1-15 seconds each and <=120 seconds total')
+            if len(shots) != len(ids) or any(not 0 < s['duration'] <= 15 for s in shots):
+                raise HTTPException(422, 'Selected shot durations must be positive and at most 15 seconds')
+            durations = [max(1, math.floor(s['duration'] + 0.5)) for s in shots]
+            if sum(s['duration'] for s in shots) > 120 or sum(durations) > 120:
+                raise HTTPException(422, 'Selected shots exceed 120 seconds in total')
             if sum(p['owner_id'] == owner for p in self.projects.data['projects'].values()) >= 100:
                 raise HTTPException(429, 'Project limit reached')
             now = int(time.time())
