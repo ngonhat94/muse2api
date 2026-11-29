@@ -133,9 +133,9 @@ class ReferenceVideosTest(unittest.TestCase):
                 s.import_shots('alice', job['id'], dict(request_id=str(uuid4()), shot_ids=['a']))
             self.assertEqual(not_ready.exception.status_code, 409)
         shots = [dict(id=str(i), order=i, start=i*15, end=(i+1)*15, duration=15) for i in range(13)]
-        shots += [dict(id='short', order=13, start=0, end=.5, duration=.5)]
+        shots += [dict(id='short', order=13, start=29, end=29.07, duration=.07)]
         s.update('alice', job['id'], status='completed', shots=shots)
-        for ids in ([str(i) for i in range(9)], [str(i) for i in range(13)], ['short']):
+        for ids in ([str(i) for i in range(9)], [str(i) for i in range(13)], [str(i) for i in range(8)] + ['short']):
             with self.assertRaises(HTTPException) as invalid:
                 s.import_shots('alice', job['id'], dict(request_id=str(uuid4()), shot_ids=ids))
             self.assertEqual(invalid.exception.status_code, 422)
@@ -145,6 +145,9 @@ class ReferenceVideosTest(unittest.TestCase):
         p.patch('alice', project['id'], dict(revision=1, title='Edited'))
         self.assertEqual(s.import_shots('alice', job['id'], dict(req, shot_ids=['0','1']))['title'], 'Edited')
         self.assertEqual(len(p.data['projects']), 1)
+        short = s.import_shots('alice', job['id'], dict(request_id=str(uuid4()), shot_ids=['short']))
+        self.assertEqual(short['scenes'][0]['duration'], 1)
+        self.assertIn('29.000-29.070', short['scenes'][0]['prompt'])
 
     def test_worker_async_authority_quota_cleanup_and_restart(self):
         from reference_videos import ReferenceService
