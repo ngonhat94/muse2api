@@ -225,5 +225,9 @@
   [
     "test_pot_isolation.py",
     []
+  ],
+  [
+    "test_vietsub.py",
+    []
   ]
 ]
