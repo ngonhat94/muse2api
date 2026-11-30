@@ -1,0 +1,16 @@
+# Facebook Page video publication
+
+Opt in from a video project. The application publishes an owned current MP4, a completed Vietsub derived from that MP4, or one future project render. Each approval covers one video on one Page. The backend can wait for a render and a local scheduled timestamp while the client is closed. A late render is sent after it completes. The original project revision can change during rendering, but an outdated or superseded output cannot be published.
+
+## Configuration
+
+Use a Meta app with Facebook Login and a registered HTTPS redirect URI ending in `/public/facebook/callback`. Provide `MUSE_META_APP_ID`, `MUSE_META_APP_SECRET`, and `MUSE_META_REDIRECT_URI` on the API server. For real users, arrange appropriate app mode, permission access level and Meta App Review. Disable logging query strings on the callback at reverse proxies. Page access tokens are encrypted using the backend's existing account encryption key and bound to the Muse owner and credential version. Graph API v27.0 requests require pages_show_list, pages_read_engagement, pages_manage_posts and CREATE_CONTENT on the target Page.
+
+1. Authenticated POST /v1/facebook/connect returns the Facebook Login URL. Follow it, approve the Pages and paste the short-lived callback pairing code into the initiating Muse account. POST /v1/facebook/pair exchanges it server-side, obtains a long-lived user token and enumerates eligible Page tokens. Muse stores only the encrypted Page credentials. DELETE /v1/facebook/connect forgets the local link and cancels queued instructions. To revoke the grant at Meta, remove the app in Facebook settings.
+2. Authenticated GET /v1/video-projects/{pid}/facebook lists available destinations, exact source filenames, proposed title/description/hashtags, and recent publication receipts. Text suggestions are deterministic and editable. A selected Vietsub uses its own caption text.
+3. POST to that path with a UUID request_id, decimal Page ID in page, source (filename or next), title, description, and when (Unix seconds or 0). Returns 202. A waiting next instruction binds at render admission or to the currently active render. Do not issue another POST to check progress. Reusing a UUID for other fields returns 409. DELETE /v1/video-projects/{pid}/facebook/{request_id} cancels a pending instruction.
+4. A single backend worker starts a resumable Meta upload, records its remote video ID before transferring bytes and checks authority before each transfer and finish. Checking and uncertain receipts only read the remote video status. If a start response is lost before the ID is known, check the Page manually. Restart during upload never resends the video. Published requires confirmation from the Facebook publishing phase. A video ID or accepted upload alone does not prove publication.
+
+The local queue and credentials use the API's protected single-writer data directory. Running the backend is required for scheduled posting. Pending capacity is 20 per owner and retained history is bounded at 500 per owner. SEO suggestions improve the description's relevance and do not predict distribution or search ranking.
+
+[Meta Page videos](https://developers.facebook.com/docs/graph-api/reference/page/videos/)

@@ -204,7 +204,7 @@ class VietsubService:
             if any(j['status']=='processing' for j in self.jobs.values()):
                 raise HTTPException(429, 'Local worker busy')
             if any(key in self.db.data.get(table, {}) for table in
-                   ('requests', 'reference_imports', 'image_imports', 'web_download_requests')):
+                   ('requests', 'reference_imports', 'image_imports', 'web_download_requests', 'facebook_publications')):
                 raise HTTPException(409, 'UUID already used for another action')
             # Retain small UUID receipts after output deletion, release caption storage.
             retained = 0
