@@ -2463,6 +2463,12 @@ def facebook_pair(req: FacebookPair, principal=Depends(auth)):
     return {'connected':True}
 
 
+@app.get('/v1/facebook/pages/{page_id}/check')
+def facebook_page_check(page_id: str, principal=Depends(auth)):
+    result = FACEBOOK.check_page(_owner(principal), principal['key_version'], page_id)
+    return JSONResponse(result, headers={'Cache-Control':'private, no-store'})
+
+
 @app.delete('/v1/facebook/connect')
 def facebook_disconnect(principal=Depends(auth)):
     FACEBOOK.disconnect(_owner(principal))

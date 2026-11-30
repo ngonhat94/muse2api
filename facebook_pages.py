@@ -31,6 +31,12 @@ class Publish(BaseModel):
     when: int = Field(default=0, ge=0)
 
 
+class MetaReadError(HTTPException):
+    def __init__(self, code=None):
+        super().__init__(502, "Facebook did not confirm the request")
+        self.graph_code = code
+
+
 class Meta:
     def __init__(self):
         self.app = os.getenv("MUSE_META_APP_ID", "")
@@ -65,10 +71,11 @@ class Meta:
             response = requests.request(
                 method, url, headers=headers, timeout=(5, 60), allow_redirects=False, **kwargs
             )
-            if response.status_code != 200:
-                raise ValueError()
             data = response.json()
-            if not isinstance(data, dict) or "error" in data:
+            if response.status_code != 200 or (isinstance(data, dict) and "error" in data):
+                error = data.get("error") if isinstance(data, dict) else None
+                raise MetaReadError(error.get("code") if isinstance(error, dict) else None)
+            if not isinstance(data, dict):
                 raise ValueError()
             return data
         except (ValueError, requests.RequestException):
@@ -85,21 +92,79 @@ class Meta:
             params=dict(fields, grant_type="fb_exchange_token", fb_exchange_token=access),
         )["access_token"]
         pages = []
-        params = dict(fields="id,name,tasks,access_token", limit=100)
+        for page in self.accounts(access, "id,name,tasks,access_token"):
+            if (
+                "CREATE_CONTENT" in page.get("tasks", [])
+                and DIGITS.fullmatch(page["id"])
+                and page.get("access_token")
+            ):
+                pages.append(dict(id=page["id"], name=page["name"], token=page["access_token"]))
+        return pages, access
+
+    def accounts(self, access, fields):
+        params = dict(fields=fields, limit=100)
         for _ in range(10):
             result = self.call("GET", GRAPH + "/me/accounts", access, params=params)
-            for page in result["data"]:
-                if (
-                    "CREATE_CONTENT" in page.get("tasks", [])
-                    and DIGITS.fullmatch(page["id"])
-                    and page.get("access_token")
-                ):
-                    pages.append(dict(id=page["id"], name=page["name"], token=page["access_token"]))
+            yield from result["data"]
             paging = result.get("paging", {})
             if not paging.get("next"):
-                return pages
+                return
             params["after"] = paging["cursors"]["after"]
         raise HTTPException(422, "Too many Facebook Pages")
+
+    def check_page(self, page, user_access):
+        pid = page["id"]
+        try:
+            debug = self.call(
+                "GET",
+                GRAPH + "/debug_token",
+                self.app + "|" + self.secret,
+                params={"input_token": page["token"]},
+            ).get("data", {})
+            if debug.get("is_valid") is False or any(
+                0 < int(debug.get(k) or 0) <= time.time() for k in ("expires_at", "data_access_expires_at")
+            ):
+                return "expired", page["name"]
+            if (
+                debug.get("is_valid") is not True
+                or str(debug.get("app_id")) != self.app
+                or not isinstance(debug.get("scopes"), list)
+            ):
+                return "unverified", page["name"]
+            identity = debug.get("profile_id")
+            if identity is None:
+                identity = self.call("GET", GRAPH + "/me", page["token"], params={"fields": "id"}).get("id")
+            if str(identity) != pid:
+                return "unverified", page["name"]
+            required = set(SCOPE.split(","))
+            if not required.issubset(debug["scopes"]) or any(
+                grant.get("scope") in required
+                and "target_ids" in grant
+                and pid not in {str(x) for x in grant["target_ids"]}
+                for grant in debug.get("granular_scopes", [])
+            ):
+                return "missing_permission", page["name"]
+        except (HTTPException, AttributeError, ValueError, TypeError):
+            return "unverified", page["name"]
+        if not user_access:
+            return "reconnect", page["name"]
+        try:
+            for row in self.accounts(user_access, "id,name,tasks"):
+                if row["id"] == pid:
+                    if not isinstance(row.get("tasks"), list):
+                        return "unverified", page["name"]
+                    return ("ready" if "CREATE_CONTENT" in row["tasks"] else "missing_permission"), row[
+                        "name"
+                    ]
+            return "missing_permission", page["name"]
+        except MetaReadError as err:
+            if err.graph_code == 190:
+                return "expired", page["name"]
+            if err.graph_code in (10, 200):
+                return "missing_permission", page["name"]
+        except (HTTPException, KeyError, TypeError):
+            pass
+        return "unverified", page["name"]
 
     def upload(self, page, token, handle, body, record_id, check):
         size = os.fstat(handle.fileno()).st_size
@@ -237,7 +302,7 @@ class Facebook:
             entry = self.pending[state]
             code = entry.pop("code")
             entry.pop("ticket")
-        pages = self.meta.pages(code)
+        pages, user_access = self.meta.pages(code)
         if not pages:
             raise HTTPException(403, "No Facebook Page with content creation permission")
         authority = self.reserve(owner, version)
@@ -247,7 +312,11 @@ class Facebook:
                 if self.pending.get(state) is not entry or entry["expires"] <= time.monotonic():
                     raise HTTPException(409, "Facebook connection superseded")
                 self.pending.pop(state)
-                self.links[owner] = dict(version=version, pages=self.cipher.encode(pages))
+                self.links[owner] = dict(
+                    version=version,
+                    pages=self.cipher.encode(pages),
+                    user_grant=self.cipher.encode([{"access": user_access}]),
+                )
                 self.db.save()
         finally:
             authority.release()
@@ -255,6 +324,28 @@ class Facebook:
     def pages(self, owner, version):
         item = self.links.get(owner)
         return self.cipher.decode(item["pages"]) if item and item["version"] == version else []
+
+    def check_page(self, owner, version, pid):
+        if not self.meta.available():
+            raise HTTPException(503, "Facebook app is not configured")
+        with self.db.lock:
+            page = next((p for p in self.pages(owner, version) if p["id"] == pid), None)
+            if not page:
+                raise HTTPException(404, "Linked Page not found")
+            link = self.links[owner]
+            grant = link.get("user_grant")
+            access = self.cipher.decode(grant)[0]["access"] if grant else None
+        authority = self.reserve(owner, version)
+        try:
+            authority.check()
+            status, name = self.meta.check_page(page, access)
+            with self.db.lock:
+                authority.check()
+                if self.links.get(owner) is not link:
+                    raise HTTPException(409, "Facebook connection changed")
+                return dict(id=pid, name=name, status=status, checked_at=int(time.time()))
+        finally:
+            authority.release()
 
     def disconnect(self, owner):
         with self.db.lock:
@@ -295,6 +386,7 @@ class Facebook:
             jobs = [j for j in self.jobs.values() if j["owner"] == owner and j["pid"] == pid]
             return dict(
                 available=self.meta.available(),
+                supports_page_check=True,
                 pages=[dict(id=a["id"], name=a["name"]) for a in self.pages(owner, version)],
                 sources=self.sources(owner, p),
                 copy=copy_for(p),
