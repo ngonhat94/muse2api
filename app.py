@@ -58,6 +58,7 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseProxyError, MuseSessionUnavailable
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
+import vietsub_upload
 from store import ADMIN_OWNER, Store, account_expiry, min_expiry, valid_media_name
 from tenant import UserStore
 from proxy import normalize_server, request_proxy_context, split_proxy_url
@@ -2509,6 +2510,22 @@ class VietsubCreate(BaseModel):
 @app.get('/v1/vietsub/capability')
 def vietsub_capability(principal=Depends(auth)):
     return {'available': bool(VIETSUB.config()), 'screen_available': bool(screen_settings()), 'max_seconds': 120, 'max_bytes': 64 * 1024**2}
+
+
+@app.get('/v1/vietsub/uploads/{digest}')
+def vietsub_upload_receipt(digest: str, principal=Depends(auth)):
+    return vietsub_upload.receipt(store, _owner(principal), digest)
+
+
+@app.put('/v1/vietsub/uploads/{digest}')
+async def upload_vietsub_source(digest: str, request: Request, principal=Depends(auth)):
+    owner = _owner(principal)
+    job = OutstandingJob(owner, principal.get('key_version'))
+    try:
+        return await vietsub_upload.receive(request, store, owner, digest, job.check,
+                                            lambda: _project_preflight(principal))
+    finally:
+        job.release()
 
 
 @app.post('/v1/vietsub', status_code=202)

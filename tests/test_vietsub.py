@@ -1,4 +1,5 @@
 """Offline wire + FFmpeg round trip with a deterministic timed translation."""
+import hashlib
 import subprocess
 import tempfile
 import time
@@ -17,6 +18,39 @@ from vietsub_worker import phrases
 
 
 class VietsubTests(unittest.TestCase):
+    def test_device_upload(self):
+        client = TestClient(app.app)
+        admin = {'Authorization': 'Bearer ' + app.CFG.api_key}
+        identity = client.post('/admin/users', headers=admin, json={'label': 'Upload fixture'}).json()
+        headers = {'Authorization': 'Bearer ' + identity['api_key'], 'Content-Type': 'video/mp4'}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'silent.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=s=160x90:d=1',
+                            '-threads', '1', str(path)], check=True)
+            data = path.read_bytes()
+        url = '/v1/vietsub/uploads/' + hashlib.sha256(data).hexdigest()
+        self.assertEqual(client.put(url, content=data).status_code, 401)
+        self.assertEqual(client.get(url, headers=headers).status_code, 404)
+        self.assertEqual(client.put(url, headers=headers, content=b'wrong').status_code, 409)
+        bad = b'xxxxftypisom' * 10
+        self.assertEqual(client.put('/v1/vietsub/uploads/' + hashlib.sha256(bad).hexdigest(),
+                                    headers=headers, content=bad).status_code, 422)
+        with patch('vietsub_upload.LIMIT', len(data)-1):
+            self.assertEqual(client.put(url, headers=headers, content=data).status_code, 413)
+        with patch.object(app.store, 'storage_limits', return_value={'bytes': len(data)-1, 'files': 1}):
+            self.assertEqual(client.put(url, headers=headers, content=data).status_code, 507)
+        self.assertEqual(client.get(url, headers=headers).status_code, 404)
+        reply = client.put(url, headers=headers, content=data)
+        self.assertEqual(reply.status_code, 200, reply.text)
+        with patch.object(app.store, 'write_media', side_effect=AssertionError('duplicate write')):
+            self.assertEqual(client.put(url, headers=headers, content=data).json(), reply.json())
+        self.assertEqual(client.get(url, headers=headers).json(), reply.json())
+        self.assertEqual(client.get(url, headers=admin).status_code, 404)
+        name = reply.json()['media_id']
+        with app.store.open_media(name) as handle:
+            self.assertEqual(handle.read(), data)
+        self.assertEqual(app.store.media_owner(name), identity['user']['id'])
+
     def test_bounds_and_grouping(self):
         words = [SimpleNamespace(text=w,start_time=a,end_time=b) for w,a,b in
                  [('你',0,.2),('好',.2,.4),('再见',1.1,1.6)]]
