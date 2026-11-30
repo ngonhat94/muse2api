@@ -25,3 +25,14 @@ All routes use the active Muse bearer credential.
 - Other owners receive 404. Requests never auto-resubmit. An explicit retry of a failed job uses a new UUID.
 
 Model references: [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR), [M2M100](https://huggingface.co/facebook/m2m100_418M).
+
+## Automatic on-screen Chinese text
+
+Set `mode` to `screen` on POST for Chinese text embedded in the picture. Omitting it selects `speech`. The request UUID binds both the source and mode. `screen_available` on the capability response is independent of speech. Configure these absolute paths in the API environment:
+
+- `MUSE_VIETSUB_OCR_PYTHON` points to a separate local Python environment with `rapidocr-onnxruntime==1.4.4` (bundled Chinese PP-OCRv4 weights), `ctranslate2`, and `sentencepiece`.
+- `MUSE_VIETSUB_OCR_TRANSLATOR` points to a local CTranslate2 conversion of Helsinki-NLP/opus-mt-zh-vi with its model.bin, config.json, shared_vocabulary.json, source.spm and target.spm. The trial used the Android int8 conversion by manancode, revision 3b89c3c2531af56d2d82ed85e9eda58a55147cb1. Model provisioning is separate from serving requests.
+
+FFmpeg samples the displayed picture twice per second. The worker ranks horizontal bands by distinct Chinese strings and persistence, groups consecutive duplicates, and translates locally on CPU. The render covers the detected line and puts Vietnamese text over it. Existing audio is optional. Inputs share the existing 120-second and 64 MiB limits. Subtitles shorter than a sampling interval can be missed. The intended input is one stationary horizontal subtitle line.
+
+The receipt lists ambiguous or low-confidence intervals in `review` as millisecond `start` and `end` values. These intervals retain the original pixels. If no usable lines remain, the terminal status is `needs_review` and there are no exports. Completed jobs expose the same three formats as speech jobs. Automatic detection can select the wrong line in complex scenes.

@@ -24,6 +24,43 @@ class VietsubTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             captions([dict(start=1,end=0,text='x')],100,'srt')
 
+    def test_screen_band_tracking_and_ambiguous_intervals(self):
+        from vietsub_screen import subtitle_cues
+        def line(text,y,score=1):
+            return ([.2,y,.8,y+.05],text,score)
+        samples = [(at,[line('水印',.1),line(text,.7,score)]) for at,text,score in
+                   [(0,'你好',1),(500,'你好',1),(1000,'你好',.6),(1500,'再见',1)]]
+        cues, review = subtitle_cues(samples,1900)
+        self.assertEqual([(c['start'],c['end'],c['source']) for c in cues],[(0,1000,'你好'),(1500,1900,'再见')])
+        self.assertEqual(review,[dict(start=1000,end=1500)])
+        cues, review = subtitle_cues([(0,[line('你好',.1),line('再见',.7)])],500)
+        self.assertEqual((cues,review),([],[dict(start=0,end=500)]))
+
+    def test_silent_render_uses_detected_position(self):
+        from vietsub import render
+        owner, name = 'test-ocr-owner', 'test-ocr-position.mp4'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root/'silent.mp4'
+            subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=c=white:s=320x200:d=2',
+                            '-c:v','libx264','-threads','1',str(source)],check=True)
+            app.store.write_media(name,source.read_bytes(),owner)
+            cue = dict(start=500,end=1500,text='Tiếng Việt',box=[.15,.10,.85,.30])
+            review = [dict(start=1500,end=2000)]
+            with patch('vietsub.recognize_screen', return_value=dict(cues=[cue],review=review)):
+                srt,vtt,video,flagged = render(app.store,owner,name,root,lambda:None,
+                                               lambda _: self.fail('ASR invoked'),screen_paths=['fixture'])
+            self.assertEqual(flagged,review)
+            self.assertIn('00:00:00,500 --> 00:00:01,500',srt)
+            self.assertIn('Tiếng Việt',vtt)
+            output = root/'result.mp4'
+            output.write_bytes(video)
+            for at,covered in [('0.2',False),('1',True),('1.7',False)]:
+                frame = subprocess.check_output(['ffmpeg','-v','error','-ss',at,'-i',str(output),
+                                                 '-frames:v','1','-pix_fmt','gray','-f','rawvideo','-threads','1','-'])
+                self.assertEqual(frame[40*320+55] < 128,covered)
+                self.assertGreater(frame[170*320+55],230)
+
     def test_recover_interrupted_publication(self):
         from video_projects import ProjectService
         from vietsub import VietsubService
@@ -68,6 +105,7 @@ class VietsubTests(unittest.TestCase):
                 self.assertEqual(client.post(path,headers=admin,json=body).status_code,404)
                 reply = client.post(path,headers=headers,json=body)
                 self.assertEqual(reply.status_code,202,reply.text)
+                self.assertEqual(client.post(path,headers=headers,json=dict(body,mode='screen')).status_code,409)
                 self.assertEqual(client.get(path+'/'+rid,headers=admin).status_code,404)
                 self.assertEqual(client.post(path,headers=headers,json=dict(body,media_id='other.mp4')).status_code,409)
                 for _ in range(150):

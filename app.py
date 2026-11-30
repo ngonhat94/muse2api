@@ -23,7 +23,7 @@ OpenAI 兼容:
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import asyncio
 import copy
@@ -2433,11 +2433,12 @@ from web_downloads import DownloadService, DownloadCreate
 WEB_DOWNLOADS = DownloadService(VIDEO_PROJECTS, store, Path(CFG.data_dir) / 'web-video-scratch')
 from shorts import ShortsService, Draft, DraftUpdate
 SHORTS = ShortsService(VIDEO_PROJECTS)
-from vietsub import VietsubService
+from vietsub import VietsubService, screen_settings
 VIETSUB = VietsubService(VIDEO_PROJECTS, store)
 
 
 class VietsubCreate(BaseModel):
+    mode: Literal['speech', 'screen'] = 'speech'
     model_config = {'extra': 'forbid'}
     request_id: uuid.UUID
     media_id: str = Field(min_length=1, max_length=255)
@@ -2445,14 +2446,14 @@ class VietsubCreate(BaseModel):
 
 @app.get('/v1/vietsub/capability')
 def vietsub_capability(principal=Depends(auth)):
-    return {'available': bool(VIETSUB.config()), 'max_seconds': 120, 'max_bytes': 64 * 1024**2}
+    return {'available': bool(VIETSUB.config()), 'screen_available': bool(screen_settings()), 'max_seconds': 120, 'max_bytes': 64 * 1024**2}
 
 
 @app.post('/v1/vietsub', status_code=202)
 def create_vietsub(req: VietsubCreate, principal=Depends(auth)):
     owner = _owner(principal)
     VIETSUB.submit(owner, str(req.request_id), req.media_id, lambda: _project_preflight(principal),
-                   lambda: OutstandingJob(owner, principal.get('key_version')))
+                   lambda: OutstandingJob(owner, principal.get('key_version')), req.mode)
     return get_vietsub(req.request_id, principal)
 
 
@@ -2462,7 +2463,7 @@ def get_vietsub(rid: uuid.UUID, principal=Depends(auth)):
     job = VIETSUB.get(owner, str(rid))
     if job['status'] == 'completed':
         if store.media_owner(job['output']) != owner:
-            return dict(request_id=str(rid), media_id=job['media_id'], status='removed')
+            return dict(request_id=str(rid), media_id=job['media_id'], mode=job.get('mode','speech'), status='removed')
         job['url'] = media_url(job['output'], owner)
     return job
 
