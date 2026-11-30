@@ -2422,7 +2422,7 @@ def get_video(task_id: str, principal=Depends(auth)):
 
 # ------------------------- Durable idea-to-video projects -------------------------
 from pathlib import Path
-from video_projects import (ProjectService, ProjectCreate, ProjectPatch, Revision,
+from video_projects import (ProjectService, ProjectCreate, GroupedProjectPatch, Revision,
                             Submission, NarrationSubmission, PlanningSubmission, PlanningFailure, planning_content,
                             render_mp4, render_capability)
 _PLANNING_DIAGNOSTICS = contextvars.ContextVar('planning_diagnostics', default=False)
@@ -2557,6 +2557,8 @@ def _project_view(pid, principal):
         state = _task_observation(task, owner)
         return {'status': state.get('status'), 'media_id': (state.get('result') or {}).get('filename')}
     project = VIDEO_PROJECTS.reconcile(owner, pid, observe, lambda mid: store.media_owner(mid) == owner)
+    if project.get('grouped_reference'):
+        project['generation_requests_per_minute'] = (principal.get('limits') or {}).get('generations_per_minute') or 12
     for scene in project['scenes']:
         for take in scene['attempts']:
             mid = take['media_id']
@@ -2783,7 +2785,7 @@ def get_video_project(pid: str, principal=Depends(auth)):
 
 
 @app.patch('/v1/video-projects/{pid}')
-def patch_video_project(pid: str, req: ProjectPatch, principal=Depends(auth)):
+def patch_video_project(pid: str, req: GroupedProjectPatch, principal=Depends(auth)):
     VIDEO_PROJECTS.patch(_owner(principal), pid, req.model_dump(exclude_unset=True))
     return _project_view(pid, principal)
 
@@ -3014,7 +3016,8 @@ def render_video_project(pid: str, req: Submission, principal=Depends(auth)):
         job = OutstandingJob(owner, version)
         try:
             job.check()
-            mid = render_mp4(store, owner, clips, aspect, Path(CFG.data_dir) / 'project-scratch')
+            mid = render_mp4(store, owner, clips, aspect, Path(CFG.data_dir) / 'project-scratch',
+                             grouped=VIDEO_PROJECTS.get(owner, pid).get('grouped_reference') is True)
             try:
                 job.check()
             except BaseException:

@@ -213,19 +213,24 @@ class ReferenceService:
     def import_shots(self, owner, jid, request):
         import copy
         import uuid
-        from video_projects import ProjectCreate, validated
-        if not isinstance(request, dict) or set(request) - {'request_id', 'shot_ids', 'title'}:
+        from video_projects import GROUPED_SCENE_LIMIT, GROUPED_DURATION_LIMIT, ProjectCreate, validated
+        if not isinstance(request, dict) or set(request) - {'request_id', 'shot_ids', 'title', 'grouped'}:
             raise HTTPException(422, 'Invalid reference import payload')
         try:
             rid = str(uuid.UUID(request['request_id']))
+            grouped = request.get('grouped', False)
+            if type(grouped) is not bool:
+                raise ValueError()
             ids = request['shot_ids']
-            if not isinstance(ids, list) or not 1 <= len(ids) <= 12 or any(not isinstance(s, str) for s in ids) or len(set(ids)) != len(ids):
+            if not isinstance(ids, list) or not 1 <= len(ids) <= (24 if grouped else 12) or any(not isinstance(s, str) for s in ids) or len(set(ids)) != len(ids):
                 raise ValueError()
             title = request.get('title', 'Reference storyboard')
             fields = validated(ProjectCreate, dict(title=title, idea='Editable reference storyboard; no semantic analysis performed.'))
         except (KeyError, ValueError, TypeError, AttributeError):
             raise HTTPException(422, 'Invalid reference import payload') from None
         fingerprint = dict(job=jid, shot_ids=sorted(ids), title=title)
+        if grouped:
+            fingerprint['grouped'] = True
         key = owner + ':' + rid
         with self.projects.lock:
             job = self.owned(owner, jid)
@@ -239,21 +244,30 @@ class ReferenceService:
                 raise HTTPException(409, 'request_id already used for another action')
             if job['status'] != 'completed':
                 raise HTTPException(409, 'Reference video is not completed')
-            shots = [s for s in job['shots'] if s['id'] in ids]
-            if len(shots) != len(ids) or any(not 0 < s['duration'] <= 15 for s in shots):
-                raise HTTPException(422, 'Selected shot durations must be positive and at most 15 seconds')
-            durations = [max(1, math.floor(s['duration'] + 0.5)) for s in shots]
-            if sum(s['duration'] for s in shots) > 120 or sum(durations) > 120:
-                raise HTTPException(422, 'Selected shots exceed 120 seconds in total')
+            shots = sorted((s for s in job['shots'] if s['id'] in ids), key=lambda s: s['order'])
+            if len(shots) != len(ids) or any(not 0 < s['duration'] <= (120 if grouped else 15) for s in shots):
+                raise HTTPException(422, 'Invalid reference shot duration')
+            if math.fsum(s['duration'] for s in shots) > 120 + 1e-8:
+                raise HTTPException(422, 'Selected source exceeds 120 seconds')
+            parts = []
+            for shot in shots:
+                for offset in range(0, math.ceil(shot['duration']), 15):
+                    length = min(15, shot['duration'] - offset)
+                    seconds = max(1, math.floor(length + 0.5))
+                    parts.append((shot, shot['start'] + offset, min(shot['end'], shot['start'] + offset + 15), seconds))
+            if len(parts) > GROUPED_SCENE_LIMIT or sum(part[3] for part in parts) > (GROUPED_DURATION_LIMIT if grouped else 120):
+                raise HTTPException(422, 'Project exceeds scene or duration limit')
             if sum(p['owner_id'] == owner for p in self.projects.data['projects'].values()) >= 100:
                 raise HTTPException(429, 'Project limit reached')
             now = int(time.time())
             p = dict(fields, aspect_ratio='16:9', id=uuid.uuid4().hex, owner_id=owner, revision=1,
                      script='Editable placeholder script. Describe the selected shots before approving; no semantic analysis performed.',
                      script_approved=False, scenes=[], render=None, created_at=now, updated_at=now)
-            for order, (shot, duration) in enumerate(zip(shots, durations)):
+            if grouped:
+                p['grouped_reference'] = True
+            for order, (shot, start, end, duration) in enumerate(parts):
                 prompt = (f"Editable placeholder for reference shot {shot['order'] + 1} "
-                          f"({shot['start']:.3f}-{shot['end']:.3f} seconds). "
+                          f"({start:.3f}-{end:.3f} seconds). "
                           'No semantic analysis performed. Describe subject, setting, action and camera before approving.')
                 p['scenes'].append(dict(id=uuid.uuid4().hex, order=order, narration='', prompt=prompt,
                                         duration=duration, approved=False, selected_attempt_id=None, attempts=[]))

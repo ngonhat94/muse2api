@@ -154,6 +154,19 @@ class ProjectPatch(BaseModel):
     scenes: list[SceneEdit] | None = Field(default=None, max_length=12)
 
 
+# Up to 24 source shots plus the extra 15-second pieces of a 120-second source.
+GROUPED_SCENE_LIMIT = 32
+GROUPED_DURATION_LIMIT = 144
+
+
+class GroupedSceneEdit(SceneEdit):
+    order: int = Field(ge=0, lt=GROUPED_SCENE_LIMIT)
+
+
+class GroupedProjectPatch(ProjectPatch):
+    scenes: list[GroupedSceneEdit] | None = Field(default=None, max_length=GROUPED_SCENE_LIMIT)
+
+
 class Revision(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     revision: int = Field(ge=1)
@@ -184,12 +197,12 @@ def render_capability():
         raise HTTPException(503, 'Rendering unavailable: ffmpeg and ffprobe are required on server PATH')
 
 
-def render_mp4(store, owner, clips, aspect, scratch):
+def render_mp4(store, owner, clips, aspect, scratch, *, grouped=False):
     """Only owner-opened regular media; isolated local copies; no remote protocols."""
     render_capability()
-    if aspect not in ('16:9', '9:16') or not 1 <= len(clips) <= 12:
+    if aspect not in ('16:9', '9:16') or not 1 <= len(clips) <= (GROUPED_SCENE_LIMIT if grouped else 12):
         raise ValueError('Invalid render bounds')
-    if any(type(c['duration']) is not int or not 1 <= c['duration'] <= 15 for c in clips) or sum(c['duration'] for c in clips) > 120:
+    if any(type(c['duration']) is not int or not 1 <= c['duration'] <= 15 for c in clips) or sum(c['duration'] for c in clips) > (GROUPED_DURATION_LIMIT if grouped else 120):
         raise ValueError('Invalid render duration')
     usage = store.storage_usage(owner)
     from protection import StorageQuotaExceeded
@@ -208,6 +221,7 @@ def render_mp4(store, owner, clips, aspect, scratch):
     with tempfile.TemporaryDirectory(prefix='project-render-', dir=scratch) as folder:
         root = Path(folder)
         total_bytes = 0
+        encoded_bytes = 0
         for i, clip in enumerate(clips):
             mid = clip['media_id']
             if store.media_owner(mid) != owner:
@@ -249,6 +263,10 @@ def render_mp4(store, owner, clips, aspect, scratch):
                     '-af', 'aresample=48000,apad', '-t', str(clip['duration']), '-c:v', 'libx264', '-threads', '1', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
                     '-c:a', 'aac', '-ac', '2', '-ar', '48000', '-b:a', '128k', '-map_metadata', '-1', '-fs', str(64*1024**2), str(root/f'part{i}.mp4')]
             run(cmd)
+            source.unlink()
+            encoded_bytes += (root / f'part{i}.mp4').stat().st_size
+            if encoded_bytes > 256 * 1024**2:
+                raise ValueError('Render output size limit exceeded')
         listing = root / 'cuts.txt'
         listing.write_text(''.join(f"file 'part{i}.mp4'\n" for i in range(len(clips))))
         output = root / 'final.mp4'
@@ -762,9 +780,10 @@ class ProjectService:
         return self.get(owner, pid)
 
     def patch(self, owner, pid, data):
-        fields = validated(ProjectPatch, data)
         with self.lock:
             original = self.owned(owner, pid)
+            grouped = original.get('grouped_reference') is True
+            fields = validated(GroupedProjectPatch if grouped else ProjectPatch, data)
             self.revision(original, fields.pop('revision'))
             p = copy.deepcopy(original)
             global_change = any(k in fields and fields[k] != p[k] for k in ('idea', 'aspect_ratio', 'script'))
@@ -801,8 +820,9 @@ class ProjectService:
                         new['approved'] = False
                     editorial |= content_change or not old or any(new.get(k) != old.get(k) for k in ('order', 'approved', 'selected_attempt_id'))
                     scenes.append(new)
-                if len({s['order'] for s in scenes}) != len(scenes) or sum(s['duration'] for s in scenes) > 120:
-                    raise HTTPException(422, 'Scene order must be unique; total duration must not exceed 120 seconds')
+                limit = GROUPED_DURATION_LIMIT if grouped else 120
+                if len({s['order'] for s in scenes}) != len(scenes) or sum(s['duration'] for s in scenes) > limit:
+                    raise HTTPException(422, f'Scene order must be unique; total duration must not exceed {limit} seconds')
                 editorial |= set(existing) != seen
                 p['scenes'] = sorted(scenes, key=lambda s: s['order'])
             if global_change:

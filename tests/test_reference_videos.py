@@ -149,6 +149,34 @@ class ReferenceVideosTest(unittest.TestCase):
         self.assertEqual(short['scenes'][0]['duration'], 1)
         self.assertIn('29.000-29.070', short['scenes'][0]['prompt'])
 
+    def test_grouped_opt_in_preserves_source_ranges_receipts_and_ordinary_limits(self):
+        from reference_videos import ReferenceService
+        projects = ProjectService(self.root/'group-projects.json')
+        service = ReferenceService(projects, None, self.root/'scratch')
+        job = service.admit('alice')
+        shots = [dict(id='long', order=0, start=0, end=30.07, duration=30.07)]
+        service.update('alice', job['id'], status='completed', shots=shots, media={'long': 'ref.jpg'})
+        req = dict(request_id=str(uuid4()), shot_ids=['long'])
+        with self.assertRaises(HTTPException) as legacy:
+            service.import_shots('alice', job['id'], req)
+        self.assertEqual(legacy.exception.status_code, 422)
+        p = service.import_shots('alice', job['id'], dict(req, grouped=True))
+        self.assertEqual([s['duration'] for s in p['scenes']], [15, 15, 1])
+        for scene, span in zip(p['scenes'], ['0.000-15.000', '15.000-30.000', '30.000-30.070']):
+            self.assertIn(span, scene['prompt'])
+            self.assertEqual(scene['first_frame'], dict(id='ref.jpg', approved=False))
+        with self.assertRaises(HTTPException) as conflict:
+            service.import_shots('alice', job['id'], req)
+        self.assertEqual(conflict.exception.status_code, 409)
+        with self.assertRaises(HTTPException) as foreign:
+            service.import_shots('bob', job['id'], dict(req, grouped=True))
+        self.assertEqual(foreign.exception.status_code, 404)
+        ordinary = projects.create('alice', dict(title='Ordinary', idea='Test'))
+        with self.assertRaises(HTTPException) as invalid:
+            projects.patch('alice', ordinary['id'], dict(revision=1, scenes=[
+                dict(order=i, duration=1, prompt='test', narration='') for i in range(13)]))
+        self.assertEqual(invalid.exception.status_code, 422)
+
     def test_worker_async_authority_quota_cleanup_and_restart(self):
         from reference_videos import ReferenceService
         from unittest.mock import patch, Mock

@@ -387,6 +387,66 @@ class ProjectsTest(unittest.TestCase):
         with self.assertRaises(StorageQuotaExceeded):
             render_mp4(store, 'alice', clips, '16:9', root)
 
+    def test_grouped_reference_24_clips_one_retry_and_ordered_mp4(self):
+        import subprocess
+        from config import Config
+        from store import Store
+        from reference_videos import ReferenceService
+        from video_projects import render_mp4
+        root = Path(self.tmp.name)
+        store = Store(Config(base_dir=str(root / 'runtime')))
+        projects = self.service()
+        refs = ReferenceService(projects, store, root / 'refs')
+        owner = 'alice'
+        job = refs.admit(owner)
+        shots = [dict(id=str(i), order=i, start=i, end=i+1, duration=1) for i in range(24)]
+        refs.update(owner, job['id'], status='completed', shots=shots)
+        request = dict(grouped=True, request_id=str(uuid4()), shot_ids=[s['id'] for s in reversed(shots)])
+        project = refs.import_shots(owner, job['id'], request)
+        pid = project['id']
+        self.assertEqual(refs.import_shots(owner, job['id'], request)['id'], pid)
+        self.assertTrue(project['grouped_reference'])
+        scenes = [{k: v for k, v in s.items() if k != 'attempts'} for s in project['scenes']]
+        for scene in scenes:
+            scene['approved'] = True
+        project = projects.patch(owner, pid, dict(revision=1, script_approved=True, scenes=scenes))
+        observations, submitted = {}, []
+        async def synthetic_submit(task, scene):
+            index = scene['order']
+            submitted.append(index)
+            if index == 4 and submitted.count(4) == 1:
+                observations[task] = dict(status='failed')
+                return
+            gray = 12 + 9 * index
+            path = root / f'source{index}.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                            f'color=c=0x{gray:02x}{gray:02x}{gray:02x}:s=160x90:d=1',
+                            '-threads', '1', str(path)], check=True)
+            store.write_media(path.name, path.read_bytes(), owner)
+            observations[task] = dict(status='completed', media_id=path.name)
+        owns = lambda mid: store.media_owner(mid) == owner
+        for index in [*range(24), 4]:
+            sid = project['scenes'][index]['id']
+            asyncio.run(projects.generate(owner, pid, sid, dict(revision=project['revision'],
+                        request_id=str(uuid4())), synthetic_submit))
+            project = projects.reconcile(owner, pid, observations.get, owns)
+        self.assertEqual(submitted, [*range(24), 4])
+        self.assertEqual([len(s['attempts']) for s in project['scenes']], [2 if i == 4 else 1 for i in range(24)])
+        projects.render(owner, pid, dict(revision=project['revision'], request_id=str(uuid4())),
+                        lambda clips, aspect: render_mp4(store, owner, clips, aspect, root, grouped=True), owns)
+        projects.threads[-1].join(90)
+        mid = projects.render_media(owner, pid)
+        self.assertTrue(mid)
+        with store.open_media(mid) as handle:
+            output = root / 'decoded.mp4'
+            output.write_bytes(handle.read())
+        pixels = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(output), '-vf',
+                                          'fps=1,crop=2:2,format=rgb24', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'])
+        pixels = pixels[1::12]
+        self.assertEqual(len(pixels), 24)
+        for index, value in enumerate(pixels):
+            self.assertAlmostEqual(value, 12 + index * 9, delta=3)
+
     def test_owned_durable_revision_and_approval_invalidation(self):
         service = self.service()
         p = service.create('alice', {'title': 'Demo', 'idea': 'An idea', 'aspect_ratio': '16:9'})

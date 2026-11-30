@@ -47,3 +47,11 @@ Inspected upstream online: [README](https://github.com/JuneYaooo/rea-video/blob/
 Runtime packaging: Docker already includes ffmpeg/ffprobe and copies root Python modules. Native desktop requires operator-provided binaries on PATH; unavailable runtimes fail closed with 503. Use a single API process as required by the incumbent project JSON store/runtime lock; this is not a distributed queue.
 
 New imports with stored shot thumbnails attach those owned JPEGs as draft first frames. Approve them individually or replace them with still images in the project before generating clips. Replacing an imported frame leaves the reference job’s thumbnail intact.
+
+### Grouped reference import
+
+The optional boolean `grouped: true` admits 1–24 unique source shots with at most 120 seconds of source footage. It is included in the import receipt fingerprint. The service creates one owner-bound draft and retains source order even when IDs arrive in a different order. For a shot longer than 15 seconds it creates consecutive pieces of at most 15 seconds. Each piece retains its exact source range in the prompt and the source shot's draft thumbnail for review or replacement. Each generated clip duration is rounded separately with a minimum of one second.
+
+The returned project has `grouped_reference: true`. Its edit and final-render limits are 32 scenes and 144 requested seconds to accommodate segmentation and rounding. Ordinary projects and imports without the flag retain their existing limits. Project views also expose the tenant's `generation_requests_per_minute` guidance for pacing new submissions. The server enforces its existing rate, storage, authority, revision and UUID checks independently on every request.
+
+The client partitions the ordered project scenes into consecutive groups of at most 12 clips and 120 requested seconds each. After review and explicit user confirmation it submits only missing clips, observes each group, and invokes the existing render endpoint once all scenes have completed selected takes. A failed take remains in its own scene. Selecting a replacement does not regenerate other clips. The single FFmpeg export uses every selected take in project order with the existing audio and ownership checks, without intermediate group exports.
