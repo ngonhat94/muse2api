@@ -36,3 +36,14 @@ Set `mode` to `screen` on POST for Chinese text embedded in the picture. Omittin
 FFmpeg samples the displayed picture twice per second. The worker ranks horizontal bands by distinct Chinese strings and persistence, groups consecutive duplicates, and translates locally on CPU. The render covers the detected line and puts Vietnamese text over it. Existing audio is optional. Inputs share the existing 120-second and 64 MiB limits. Subtitles shorter than a sampling interval can be missed. The intended input is one stationary horizontal subtitle line.
 
 The receipt lists ambiguous or low-confidence intervals in `review` as millisecond `start` and `end` values. These intervals retain the original pixels. If no usable lines remain, the terminal status is `needs_review` and there are no exports. Completed jobs expose the same three formats as speech jobs. Automatic detection can select the wrong line in complex scenes.
+
+## Upload a source from a device
+
+Send the raw MP4 with bearer authentication and Content-Type `video/mp4` to
+`PUT /v1/vietsub/uploads/{sha256}`. Use the lowercase SHA-256 of the exact bytes.
+The server checks the digest, MP4 container, video stream, dimensions and duration,
+and applies the owner's library quota. Silent video is supported for screen OCR.
+A successful response contains `media_id` for use in the normal Vietsub request.
+Uploading alone does not submit a subtitle job. Identical uploads share one
+library source per owner. After a lost response, GET the same URI for the receipt.
+A deleted or unknown source returns 404 and can be explicitly uploaded again.
