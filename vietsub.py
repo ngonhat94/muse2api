@@ -11,7 +11,9 @@ import time
 import uuid
 from pathlib import Path
 
+from PIL import Image
 from fastapi import HTTPException
+from vietsub_overlay import FONT, overlay
 from shorts_render import Pipeline, capability as ffmpeg_capability
 
 LIMIT = 64 * 1024**2
@@ -43,6 +45,43 @@ def settings():
                 any(directory.glob('*.safetensors')) or any(directory.glob('pytorch_model*.bin'))):
             return None
     return paths if runtime_ready(paths[0], Path(paths[0]).stat().st_mtime_ns) else None
+
+
+@lru_cache(maxsize=4)
+def ocr_runtime(python, modified):
+    try:
+        probe = subprocess.run([python, '-I', '-c', 'import rapidocr_onnxruntime, cv2, ctranslate2, sentencepiece'],
+                               env={'PATH': os.defpath}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
+        return probe.returncode == 0 and FONT and ffmpeg_capability()['burn_captions']
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def screen_settings():
+    python = os.getenv('MUSE_VIETSUB_OCR_PYTHON', '')
+    model = Path(os.getenv('MUSE_VIETSUB_OCR_TRANSLATOR', ''))
+    if not Path(python).is_absolute() or not Path(python).is_file() or not model.is_absolute():
+        return None
+    files = ('model.bin','config.json','shared_vocabulary.json','source.spm','target.spm')
+    if all((model/name).is_file() for name in files) and ocr_runtime(python, Path(python).stat().st_mtime_ns):
+        return [python, str(model)]
+    return None
+
+
+class ScreenReview(Exception):
+    def __init__(self, ranges):
+        self.ranges = ranges
+
+
+def recognize_screen(root, paths, duration):
+    subprocess.run([paths[0], '-I', str(WORKER.with_name('vietsub_screen.py')), str(root), paths[1], str(duration)],
+                   env={'HOME': str(root), 'PATH': os.defpath, 'OMP_NUM_THREADS': '2'}, cwd=root,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=900, check=True)
+    output = root/'ocr.json'
+    if output.stat().st_size > 256 * 1024:
+        raise ValueError('OCR result too large')
+    return json.loads(output.read_text(encoding='utf-8'))
 
 
 def translate(root, paths):
@@ -77,7 +116,7 @@ def captions(cues, duration, fmt):
     return ('WEBVTT\n\n' if fmt == 'vtt' else '') + '\n'.join(blocks)
 
 
-def render(store, owner, media, root, check, recognize):
+def render(store, owner, media, root, check, recognize, screen_paths=None):
     pipe = Pipeline(store, owner, root, time.monotonic()+1100)
     source = pipe.local(media, 'input.mp4', LIMIT)
     safe = ['-protocol_whitelist', 'file', '-format_whitelist', 'mov']
@@ -87,19 +126,36 @@ def render(store, owner, media, root, check, recognize):
     video = next((s for s in streams if s['codec_type']=='video' and not s.get('disposition',{}).get('attached_pic')), {})
     if (not math.isfinite(seconds) or not 0 < seconds <= 120 or
             not 0 < video.get('width',0)*video.get('height',0) <= 3840*2160 or
-            not any(s['codec_type']=='audio' for s in streams)):
+            (not screen_paths and not any(s['codec_type']=='audio' for s in streams))):
         raise ValueError('Unsupported source')
     base = ['ffmpeg','-v','error','-nostdin','-threads','2','-filter_threads','1',*safe,'-i',str(source),'-t',str(seconds)]
-    pipe.run([*base,'-map','0:a:0','-af','aresample=async=1:first_pts=0','-ac','1','-ar','16000',str(root/'speech.wav')])
-    check()
-    cues = recognize(root)
-    check()
     duration = round(seconds*1000)
+    review = []
+    if screen_paths:
+        pipe.run([*base, '-map', f"0:{video['index']}", '-vf',
+                  "fps=2:start_time=0:round=up,scale='min(960,iw)':'min(960,ih)':force_original_aspect_ratio=decrease",
+                  '-frames:v','240','-threads','1',str(root/'sample-%03d.jpg')])
+        check()
+        result = recognize_screen(root, screen_paths, duration)
+        cues, review = result['cues'], result['review']
+        if not cues:
+            raise ScreenReview(review)
+        with Image.open(root/'sample-001.jpg') as first:
+            canvas = first.size
+        subtitle_filter = 'ass=vi.ass'
+    else:
+        pipe.run([*base,'-map','0:a:0','-af','aresample=async=1:first_pts=0','-ac','1','-ar','16000',str(root/'speech.wav')])
+        check()
+        cues = recognize(root)
+        subtitle_filter = "subtitles=vi.srt:force_style='FontName=DejaVu Sans,FontSize=24,Outline=1.5,MarginV=12'"
+    check()
     srt, vtt = [captions(cues,duration,fmt) for fmt in ('srt','vtt')]
-    (root/'vi.srt').write_text(srt, encoding='utf-8')
-    # Fixed relative subtitle filename; FFmpeg never parses user paths as filters.
-    subprocess.run([*base,'-map',f"0:{video['index']}",'-map','0:a:0','-vf',
-                    "fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,subtitles=vi.srt:force_style='FontName=DejaVu Sans,FontSize=24,Outline=1.5,MarginV=12'",
+    if screen_paths:
+        (root/'vi.ass').write_text(overlay(cues,*canvas),encoding='utf-8')
+    else:
+        (root/'vi.srt').write_text(srt, encoding='utf-8')
+    subprocess.run([*base,'-map',f"0:{video['index']}",'-map','0:a:0?','-vf',
+                    'fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2,'+subtitle_filter,
                     '-c:v','libx264','-threads','2','-pix_fmt','yuv420p','-preset','veryfast',
                     '-c:a','aac','-movflags','+faststart','-map_metadata','-1','-fs',str(LIMIT),'out.mp4'],
                    cwd=root, timeout=180, check=True, stderr=subprocess.DEVNULL)
@@ -109,7 +165,7 @@ def render(store, owner, media, root, check, recognize):
     if output.stat().st_size >= LIMIT or abs(float(rendered['duration'])-seconds) > .15:
         raise ValueError('Incomplete output')
     check()
-    return srt, vtt, output.read_bytes()
+    return srt, vtt, output.read_bytes(), review
 
 
 class VietsubService:
@@ -135,12 +191,12 @@ class VietsubService:
                 raise HTTPException(404, 'Receipt not found')
             return {k: v for k, v in job.items() if k != 'staged'}
 
-    def submit(self, owner, rid, media, admit, reserve):
+    def submit(self, owner, rid, media, admit, reserve, mode='speech'):
         key = f'{owner}:{rid}'
         with self.db.lock:
             if key in self.jobs:
                 job = self.jobs[key]
-                if job['media_id'] != media:
+                if job['media_id'] != media or job.get('mode','speech') != mode:
                     raise HTTPException(409, 'Receipt bound to another video')
                 return dict(job)
             if not media.lower().endswith('.mp4') or self.store.media_owner(media) != owner:
@@ -163,12 +219,12 @@ class VietsubService:
                         previous.pop(field, None)
             if retained >= 128:
                 raise HTTPException(429, 'Remove an old Vietsub output before creating another')
-            paths = self.config()
+            paths = screen_settings() if mode == 'screen' else self.config()
             if not paths:
                 raise HTTPException(503, 'Local Vietsub worker unavailable')
             admit()
             authority = reserve()
-            job = dict(request_id=rid, media_id=media, status='processing')
+            job = dict(request_id=rid, media_id=media, mode=mode, status='processing')
             self.jobs[key] = job
             try:
                 self.db.save()
@@ -189,8 +245,8 @@ class VietsubService:
         try:
             check()
             with tempfile.TemporaryDirectory(prefix='muse-vietsub-') as folder:
-                srt,vtt,data = render(self.store, owner, job['media_id'], Path(folder), check,
-                                      lambda root: self.transcribe(root, paths))
+                srt,vtt,data,review = render(self.store, owner, job['media_id'], Path(folder), check,
+                                      lambda root: self.transcribe(root, paths), paths if job['mode']=='screen' else None)
             with self.db.lock:
                 check()
                 name = f'vietsub-{uuid.uuid4().hex}.mp4'
@@ -200,7 +256,11 @@ class VietsubService:
                 mid = name
                 check()
                 job.pop('staged')
-                job.update(status='completed',output=name,srt=srt,vtt=vtt)
+                job.update(status='completed',output=name,srt=srt,vtt=vtt,review=review)
+                self.db.save()
+        except ScreenReview as result:
+            with self.db.lock:
+                job.update(status='needs_review', review=result.ranges)
                 self.db.save()
         except Exception:
             with self.db.lock:
