@@ -434,7 +434,7 @@ class ProjectService:
         except (ValueError, AttributeError):
             raise HTTPException(422, 'request_id must be a UUID') from None
         key = owner + ':' + str(uuid.UUID(fields['request_id']))
-        if key in self.data.get('reference_imports', {}) or key in self.data.get('image_imports', {}) or key in self.data.get('web_download_requests', {}) or key in self.data.get('vietsub_jobs', {}):
+        if key in self.data.get('reference_imports', {}) or key in self.data.get('image_imports', {}) or key in self.data.get('web_download_requests', {}) or any(key in self.data.get(t, {}) for t in ('vietsub_jobs','facebook_publications')):
             raise HTTPException(409, 'request_id already used for reference import')
         previous = self.data['requests'].get(key)
         if previous:
@@ -740,6 +740,11 @@ class ProjectService:
                 raise HTTPException(429, 'Render capacity reached; wait for the active render')
             preflight()
             rid = uuid.uuid4().hex
+            # Bind a one-shot Facebook instruction to this exact render before saving it.
+            for publication in self.data.get('facebook_publications', {}).values():
+                if (publication['owner'] == owner and publication['pid'] == pid
+                        and publication['status'] == 'waiting' and publication['render_id'] is None):
+                    publication['render_id'] = rid
             p['render'] = dict(id=rid, status='queued', url=None, error=None, outdated=False)
             self.data['requests'][key] = {'project': pid, 'action': 'render', 'id': rid}
             self.active.add(rid)

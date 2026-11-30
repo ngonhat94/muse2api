@@ -2436,6 +2436,62 @@ SHORTS = ShortsService(VIDEO_PROJECTS)
 from vietsub import VietsubService, screen_settings
 VIETSUB = VietsubService(VIDEO_PROJECTS, store)
 
+from facebook_pages import Facebook, Publish
+from protection import AccountCipher
+FACEBOOK = Facebook(VIDEO_PROJECTS, store, OutstandingJob, AccountCipher())
+
+
+@app.post('/v1/facebook/connect')
+def facebook_begin(principal=Depends(auth)):
+    return {'url': FACEBOOK.begin(_owner(principal),principal['key_version'])}
+
+
+@app.get('/public/facebook/callback', include_in_schema=False)
+def facebook_callback(state: str, code: str):
+    ticket = FACEBOOK.callback(state,code)
+    return Response('Dán mã này vào mục Kết nối Fanpage trong phiên Muse đã mở Facebook.\n\n'+ticket,
+                    media_type='text/plain',headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer'})
+
+
+class FacebookPair(BaseModel):
+    ticket: SecretStr = Field(min_length=12,max_length=128)
+
+
+@app.post('/v1/facebook/pair')
+def facebook_pair(req: FacebookPair, principal=Depends(auth)):
+    FACEBOOK.connect(_owner(principal),principal['key_version'],req.ticket.get_secret_value())
+    return {'connected':True}
+
+
+@app.delete('/v1/facebook/connect')
+def facebook_disconnect(principal=Depends(auth)):
+    FACEBOOK.disconnect(_owner(principal))
+    return {'connected':False}
+
+
+@app.get('/v1/video-projects/{pid}/facebook')
+def facebook_view(pid: str,principal=Depends(auth)):
+    return FACEBOOK.view(_owner(principal),principal['key_version'],pid)
+
+
+@app.post('/v1/video-projects/{pid}/facebook',status_code=202)
+def facebook_publish(pid: str,req: Publish,principal=Depends(auth)):
+    FACEBOOK.submit(_owner(principal),principal['key_version'],pid,req,lambda: _project_preflight(principal))
+    return facebook_view(pid,principal)
+
+
+@app.delete('/v1/video-projects/{pid}/facebook/{rid}')
+def facebook_cancel(pid: str,rid: uuid.UUID,principal=Depends(auth)):
+    FACEBOOK.cancel(_owner(principal),pid,str(rid))
+    return facebook_view(pid,principal)
+
+
+async def _facebook_loop():
+    while True:
+        await asyncio.sleep(5)
+        if FACEBOOK.meta.available():
+            await asyncio.to_thread(FACEBOOK.tick)
+
 
 class VietsubCreate(BaseModel):
     mode: Literal['speech', 'screen'] = 'speech'
@@ -4557,6 +4613,7 @@ async def _startup():
         CFG.api_key = new_key
         log.info("未检测到 MUSE2API_KEY，已生成初始管理员密钥并写入 .env（不会写入日志）")
     asyncio.create_task(_keepalive_loop())
+    asyncio.create_task(_facebook_loop())
 
 
 @app.on_event("shutdown")

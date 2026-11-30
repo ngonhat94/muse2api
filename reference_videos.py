@@ -240,7 +240,7 @@ class ReferenceService:
                 if previous['payload'] != fingerprint:
                     raise HTTPException(409, 'request_id already used for another action')
                 return self.projects.get(owner, previous['project'])
-            if key in self.projects.data['requests'] or key in self.projects.data.get('image_imports', {}) or key in self.projects.data.get('web_download_requests', {}) or key in self.projects.data.get('vietsub_jobs', {}):
+            if key in self.projects.data['requests'] or key in self.projects.data.get('image_imports', {}) or key in self.projects.data.get('web_download_requests', {}) or any(key in self.projects.data.get(t, {}) for t in ('vietsub_jobs','facebook_publications')):
                 raise HTTPException(409, 'request_id already used for another action')
             if job['status'] != 'completed':
                 raise HTTPException(409, 'Reference video is not completed')

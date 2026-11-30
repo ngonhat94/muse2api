@@ -201,7 +201,7 @@ class DownloadService:
                 if previous['payload'] != payload:
                     raise HTTPException(409, 'request_id already used with another payload')
                 return self.get(owner, previous['job']), False
-            if any(key in self.projects.data.get(table, {}) for table in ('requests', 'reference_imports', 'image_imports', 'vietsub_jobs')):
+            if any(key in self.projects.data.get(table, {}) for table in ('requests', 'reference_imports', 'image_imports', 'vietsub_jobs', 'facebook_publications')):
                 raise HTTPException(409, 'request_id already used for another action')
             jobs = self.projects.data.get('web_downloads', {})
             owned = [j for j in jobs.values() if j['owner_id'] == owner]

@@ -229,5 +229,9 @@
   [
     "test_vietsub.py",
     []
+  ],
+  [
+    "test_facebook_pages.py",
+    []
   ]
 ]
