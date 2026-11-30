@@ -24,7 +24,7 @@ class FakeMeta(Meta):
 
     def pages(self, code):
         assert code == "synthetic"
-        return [dict(id="123", name="Page dev", token="offline-page-token")]
+        return [dict(id="123", name="Page dev", token="offline-page-token")], "synthetic-user"
 
     def upload(self, page, token, handle, body, remember, check):
         check()
@@ -77,6 +77,47 @@ class PublicationTests(unittest.TestCase):
             title="Bình minh",
             description="Trên sông #BìnhMinh",
         )
+
+    def test_page_check_is_read_only(self):
+        path = "/v1/facebook/pages/123/check"
+        valid = dict(
+            app_id="12",
+            profile_id="123",
+            is_valid=True,
+            scopes=["pages_show_list", "pages_read_engagement", "pages_manage_posts"],
+        )
+        admin_state = app.VIDEO_PROJECTS.path.read_bytes()
+        self.assertEqual(self.client.get(path, headers=self.admin).status_code, 404)
+        self.assertEqual(self.client.get(path).status_code, 401)
+        for debug, tasks, expected in [
+            (valid, ["CREATE_CONTENT"], "ready"),
+            (valid, [], "missing_permission"),
+            (dict(valid, is_valid=False), [], "expired"),
+            (
+                dict(valid, granular_scopes=[dict(scope="pages_manage_posts", target_ids=["987"])]),
+                [],
+                "missing_permission",
+            ),
+            (dict(valid, app_id="34"), [], "unverified"),
+        ]:
+            with patch.object(
+                self.fake,
+                "call",
+                side_effect=[{"data": debug}, {"data": [dict(id="123", name="Trang thử", tasks=tasks)]}],
+            ) as calls:
+                res = self.client.get(path, headers=self.auth)
+                self.assertEqual(res.json()["status"], expected)
+                self.assertGreater(res.json()["checked_at"], 0)
+                self.assertNotIn("synthetic-user", res.text)
+                self.assertTrue(all(c.args[0] == "GET" for c in calls.call_args_list))
+        self.assertEqual(app.VIDEO_PROJECTS.path.read_bytes(), admin_state)
+        self.assertNotIn(b"synthetic-user", admin_state)
+        self.assertEqual(self.fake.sent, [])
+        self.fb.links[self.owner].pop("user_grant")
+        with patch.object(self.fake, "call", return_value={"data": valid}):
+            self.assertEqual(self.client.get(path, headers=self.auth).json()["status"], "reconnect")
+        with patch.object(self.fake, "call", side_effect=HTTPException(502)):
+            self.assertEqual(self.client.get(path, headers=self.auth).json()["status"], "unverified")
 
     def test_auto_render_and_reconcile(self):
         self.assertEqual(self.client.get(self.path, headers=self.admin).status_code, 404)
