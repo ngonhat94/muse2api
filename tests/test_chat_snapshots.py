@@ -25,7 +25,7 @@ class ChatSnapshotsTest(unittest.TestCase):
         engine.reset_thread = Mock()
         engine._send = Mock()
         polls = [(0, '', False)] + [(1, text, True) for text in texts]
-        polls += [(1, texts[-1], False)] * 3
+        polls += [(1, texts[-1], False)] * 10
         engine._poll_chat = Mock(side_effect=polls)
         self.addCleanup(patch.stopall)
         patch('engine.time.sleep').start()
@@ -126,7 +126,7 @@ class ChatSnapshotsTest(unittest.TestCase):
 
     def test_unfinished_generation_is_not_a_success_or_retry(self):
         engine = self.engine([VALID])
-        engine._poll_chat.side_effect = [(0, '', False)] + [(1, VALID, True)] * 82
+        engine._poll_chat.side_effect = [(0, '', False)] + [(1, VALID, True)] * 1502
         with self.assertRaisesRegex(MuseGenerationError, 'did not finish'):
             engine.chat({}, 'synthetic')
         self.assertEqual(engine._send.call_count, 1)
