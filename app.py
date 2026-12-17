@@ -39,6 +39,7 @@ import json
 import logging
 import os
 import re
+import queue
 import secrets
 import threading
 import time
@@ -56,10 +57,20 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, RefImageSafetyError, reference_kind)
-from engine import MuseProxyError, MuseSessionUnavailable
+from engine import MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
+import shutil
+from store import (
+    ADMIN_OWNER,
+    EPHEMERAL_AUTH_COOKIES,
+    Store,
+    account_expiry,
+    clean_auth_cookies,
+    min_expiry,
+    needs_one_tap_renewal,
+    valid_media_name,
+)
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 import vietsub_upload
-from store import ADMIN_OWNER, Store, account_expiry, min_expiry, valid_media_name
 from tenant import UserStore
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
@@ -67,6 +78,56 @@ from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
 
 import sys
 log = logging.getLogger("muse2api")
+
+# Muse media-backend outages ("视频服务过载（503）") are retried; see _run_generation_locked.
+BUSY_RETRIES = max(0, int(os.environ.get("MUSE2API_BUSY_RETRIES", "3")))
+QUOTA_RETRIES = max(1, int(os.environ.get("MUSE2API_QUOTA_RETRIES", "4")))
+BUSY_RETRY_DELAY = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_DELAY", "20")))
+BUSY_RETRY_MIN_REMAINING = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_MIN_REMAINING", "180")))
+# While muse.ai is overloaded a failed video turn costs 6-7 minutes before it says so.
+# For a while after any overload reply, video tasks run on two accounts at once and the
+# first finished video wins; the other attempt is cancelled.
+VIDEO_HEDGE = os.environ.get("MUSE2API_VIDEO_HEDGE", "1") != "0"
+VIDEO_HEDGE_WINDOW = max(0.0, float(os.environ.get("MUSE2API_VIDEO_HEDGE_WINDOW", "1200")))
+VIDEO_HEDGE_LEASE_TIMEOUT = max(0.1, float(os.environ.get("MUSE2API_VIDEO_HEDGE_LEASE_TIMEOUT", "5")))
+_OVERLOAD_LOCK = threading.Lock()
+_last_overload = 0.0
+
+
+def _note_overload():
+    global _last_overload
+    with _OVERLOAD_LOCK:
+        _last_overload = time.monotonic()
+
+
+def _overload_recent() -> bool:
+    with _OVERLOAD_LOCK:
+        return _last_overload > 0 and time.monotonic() - _last_overload <= VIDEO_HEDGE_WINDOW
+
+
+def _seed_overload_from_tasks(tasks, now: float | None = None):
+    """After a restart, remember an outage that recent tasks already ran into."""
+    global _last_overload
+    now = time.time() if now is None else now
+    newest = 0.0
+    for task in tasks:
+        text = f"{task.get('error') or ''} {task.get('last_error') or ''}"
+        if "媒体服务暂时不可用" not in text:
+            continue
+        try:
+            newest = max(newest, float(task.get("updated_at") or 0))
+        except (TypeError, ValueError):
+            continue
+    age = now - newest
+    if newest and 0 <= age <= VIDEO_HEDGE_WINDOW:
+        with _OVERLOAD_LOCK:
+            _last_overload = max(_last_overload, time.monotonic() - age)
+        return True
+    return False
+
+
+class MuseCancelledError(MuseGenerationError):
+    """The parallel attempt was stopped because the other one already delivered."""
 log.setLevel(logging.INFO)
 
 
@@ -92,7 +153,7 @@ if not log.handlers:
     log.addHandler(_h)
 
 os.makedirs(CFG.data_dir, exist_ok=True)
-app = FastAPI(title="muse2api", version="1.6.12")
+app = FastAPI(title="muse2api", version="1.6.17")
 
 # Cookie 助手脚本从 muse.ai 页面发起导入请求，需要放行该来源；
 # 浏览器扩展从 chrome-extension:// 发起，也一并放行。
@@ -190,8 +251,10 @@ class AccountPoolManager:
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
                 timeout: float | None = 60.0, record_use: bool = True,
-                owner_id: str = ADMIN_OWNER) -> dict:
+                owner_id: str = ADMIN_OWNER,
+                kind: str | None = None, extra_exclude: set[str] | None = None) -> dict:
         deadline = None if timeout is None else time.monotonic() + timeout
+        extra = set(extra_exclude or ())
         with self.cond:
             while True:
                 remaining = None if deadline is None else deadline - time.monotonic()
@@ -207,14 +270,20 @@ class AccountPoolManager:
                         self.busy_accounts.add(account_id)
                         return acc
                 else:
-                    pref = preferred_id if preferred_id not in self.busy_accounts else None
-                    options = dict(preferred_id=pref, rotate=rotate,
-                                   force_rotate=force_rotate,
-                                   exclude_ids=self.busy_accounts,
-                                   record_use=record_use)
+                    excl = self.busy_accounts | extra
+                    pref = preferred_id if preferred_id not in excl else None
+                    pick_kw = dict(
+                        preferred_id=pref,
+                        rotate=rotate,
+                        force_rotate=force_rotate,
+                        exclude_ids=excl,
+                        record_use=record_use,
+                    )
                     if owner_id != ADMIN_OWNER:
-                        options["owner_id"] = owner_id
-                    acc = self.store.pick_account(**options)
+                        pick_kw["owner_id"] = owner_id
+                    if kind is not None:
+                        pick_kw["kind"] = kind
+                    acc = self.store.pick_account(**pick_kw)
                     if acc:
                         self.busy_accounts.add(acc["id"])
                         return acc
@@ -224,6 +293,15 @@ class AccountPoolManager:
                         and a.get("enabled", True) and a.get("cookies")]
                 if not live:
                     raise MuseAuthError("没有可用账号，请先在管理页面导入 cookie")
+                if not account_id and kind == "video" and not self.store.has_non_cooling_video_account(extra):
+                    earliest = self.store.earliest_video_cooldown(extra)
+                    if earliest and earliest > int(time.time()):
+                        mins = max(1, int((earliest - time.time()) / 60))
+                        wake = time.strftime("%H:%M", time.localtime(earliest))
+                        raise MuseQuotaExhaustedError(
+                            f"当前可用账号的 24 小时视频额度均在冷却中，最早约 {mins} 分钟后（{wake}）自动恢复"
+                        )
+                    raise MuseQuotaExhaustedError("暂无未冷却的可用视频账号，请稍后再试或导入新账号")
 
                 self.cond.wait(timeout=0.5 if remaining is None else min(remaining, 0.5))
 
@@ -331,6 +409,12 @@ MODELS = [
      "description": "Muse Image —— 文生图 / 图像编辑（网页免费额度）"},
     {"id": "muse-video", "object": "model", "owned_by": "muse",
      "description": "Muse Video —— 文生视频 / 图生视频（网页免费额度）"},
+    # Meta 2026-12-16 发布的新一代模型（官方 API 名）。网页按 agent 自动路由，
+    # 这两个名字与 muse-image / muse-video 走同一条网页通道，方便按官方模型名配置的客户端直接用。
+    {"id": "muse-image-2.0", "object": "model", "owned_by": "muse",
+     "description": "Muse Image 2 —— 文生图 / 多图参考编辑，文字渲染更好（网页自动路由，等同 muse-image）"},
+    {"id": "muse-video-2.0", "object": "model", "owned_by": "muse",
+     "description": "Muse Video 2 —— 4–30 秒、6 种画幅、原生音画同步，支持视频编辑 / 续拍（网页自动路由，等同 muse-video）"},
 ]
 
 # 下游（Codex / Cline / 各种客户端）习惯按 OpenAI、Anthropic 的名字传模型，
@@ -359,8 +443,10 @@ MODEL_ALIASES = {
     # ---- 生图 → muse-image ----
     "muse-img": "muse-image", "dall-e": "muse-image", "dall-e-3": "muse-image",
     "gpt-image-1": "muse-image", "flux": "muse-image", "midjourney": "muse-image",
+    "muse-image-2": "muse-image", "muse-image-2.0": "muse-image", "muse-image2": "muse-image",
     # ---- 生视频 → muse-video ----
     "muse-vid": "muse-video", "muse-videos": "muse-video",
+    "muse-video-2": "muse-video", "muse-video-2.0": "muse-video", "muse-video2": "muse-video",
     "sora": "muse-video", "sora-2": "muse-video", "veo": "muse-video",
     "veo-3": "muse-video", "kling": "muse-video", "runway": "muse-video",
 }
@@ -372,16 +458,21 @@ def resolve_model(name: str | None, default: str = "muse-image") -> str:
 
 
 # ------------------------- 鉴权 -------------------------
-def auth(authorization: str | None = Header(default=None)) -> dict:
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(401, "缺少 Authorization: Bearer <key>")
-    parts = authorization.split(None, 1)
-    token = parts[1].strip() if len(parts) > 1 else ""
-    version = ADMIN_AUTHORITY.version(token) if token else None
-    if CFG.api_key and token and secrets.compare_digest(token, CFG.api_key) and version is not None:
+def auth(authorization: str | None = Header(default=None),
+         x_api_key: str | None = Header(default=None, alias="x-api-key")) -> dict:
+    token = ""
+    if isinstance(x_api_key, str) and x_api_key.strip():
+        token = x_api_key.strip()
+    elif isinstance(authorization, str) and authorization.lower().startswith("bearer "):
+        parts = authorization.split(None, 1)
+        token = parts[1].strip() if len(parts) > 1 else ""
+    if not token:
+        raise HTTPException(401, "缺少 Authorization: Bearer <key> 或 x-api-key")
+    version = ADMIN_AUTHORITY.version(token)
+    if CFG.api_key and secrets.compare_digest(token, CFG.api_key) and version is not None:
         return {"id": ADMIN_OWNER, "label": "Administrator", "role": "admin",
                 "enabled": True, "key_version": version}
-    user = users.authenticate(token) if token else None
+    user = users.authenticate(token)
     if not user:
         raise HTTPException(401, "API key 无效")
     return user
@@ -454,7 +545,8 @@ class GenerationIdempotencyMiddleware:
                 break
         body = b''.join(chunks)
         try:
-            principal = auth(headers.get(b'authorization', b'').decode())
+            principal = auth(headers.get(b'authorization', b'').decode(),
+                             headers.get(b'x-api-key', b'').decode() or None)
             req = (VideoRequest if kind == 'video' else ImageRequest).model_validate(json.loads(body))
             if isinstance(req, ImageRequest) and path != '/v1/images/tasks' and not req.async_:
                 raise ValueError('sync unsupported')
@@ -506,14 +598,15 @@ class TenantRateMiddleware:
         if scope['type'] == 'http' and scope.get('method') != 'OPTIONS' and path.startswith(('/admin/', '/v1/')) and not path.startswith('/v1/media/'):
             headers = dict(scope.get('headers', []))
             try:
-                principal = auth(headers.get(b'authorization', b'').decode())
+                principal = auth(headers.get(b'authorization', b'').decode(),
+                                 headers.get(b'x-api-key', b'').decode() or None)
             except (HTTPException, UnicodeError):
                 response = JSONResponse(status_code=401, content={'detail': 'Invalid API key'})
                 return await response(scope, receive, send)
             owner = principal['id']
             limits = principal.get('limits', {})
             retry = REQUEST_LIMITER.admit(owner, limits.get('requests_per_minute') or int(os.environ.get('MUSE2API_REQUESTS_PER_MINUTE', 120)), 60)
-            heavy = b'idempotency-key' not in headers and scope.get('method') == 'POST' and path.startswith(('/v1/images', '/v1/videos', '/v1/chat', '/v1/responses'))
+            heavy = b'idempotency-key' not in headers and scope.get('method') == 'POST' and path.startswith(('/v1/images', '/v1/videos', '/v1/chat', '/v1/responses', '/v1/messages'))
             if not retry and heavy and path.startswith(('/v1/images', '/v1/videos')):
                 try:
                     usage = store.storage_usage(owner)
@@ -571,9 +664,10 @@ def _persist_session_cookies(acc_id: str, cookies: dict, cookies_exp: dict | Non
     acc = next((a for a in store.accounts if a["id"] == acc_id), None)
     if not acc or not cookies:
         return
-    merged = {**(acc.get("cookies") or {}), **{k: v for k, v in cookies.items() if v}}
-    exps = {**(acc.get("cookies_exp") or {}),
-            **{k: v for k, v in (cookies_exp or {}).items() if v}}
+    merged_raw = {**(acc.get("cookies") or {}), **{k: v for k, v in cookies.items() if v}}
+    exps_raw = {**(acc.get("cookies_exp") or {}),
+                **{k: v for k, v in (cookies_exp or {}).items() if v}}
+    merged, exps = clean_auth_cookies(merged_raw, exps_raw)
     if merged == (acc.get("cookies") or {}) and exps == (acc.get("cookies_exp") or {}):
         return
     # synced_at / last_keepalive mean "session confirmed"; rotation alone does not.
@@ -586,8 +680,8 @@ engine.cookie_sink = _persist_session_cookies
 
 def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False,
                        owner_id: str = ADMIN_OWNER) -> dict | None:
-    """调用 /api/session 续签账号 cookie 并写回 store，返回最新账号 dict。
-    近期（10分钟内）已续签且状态正常的账号直接复用，避免每次请求阻塞 2~3 秒 HTTP 往返。"""
+    """调用双层静默续签（One-Tap 30d 免密续签 + /api/session 48h VM 续签）并写回 store。
+    近期（10分钟内）已续签、状态正常且无需 One-Tap 续签的账号直接复用。"""
     acc = store.get_account(acc_id, owner_id=owner_id)
     if not acc or not acc.get("cookies"):
         return acc
@@ -597,7 +691,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False,
         int(acc.get("last_keepalive") or 0),
         int(engine._last_http_renew.get(acc_id, 0)),
     )
-    if not force and acc.get("ok") is True and (now - last_sync) < 600:
+    if (not force and acc.get("ok") is True and (now - last_sync) < 600
+            and not needs_one_tap_renewal(acc["cookies"], acc.get("cookies_exp"), now)):
         engine._last_http_renew[acc_id] = last_sync
         return acc
     try:
@@ -609,7 +704,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False,
                                  cookies_exp=res.get("cookies_exp"),
                                  ok=True if res.get("ok") else acc.get("ok"),
                                  synced_at=int(now))
-            store.touch_keepalive(acc_id, True, f"会话正常 (VM: {res.get('vm_state') or 'RUNNING'})",
+            ot_tag = " · 免密续签30天" if res.get("one_tap_renewed") else ""
+            store.touch_keepalive(acc_id, True, f"会话正常{ot_tag} (VM: {res.get('vm_state') or 'RUNNING'})",
                                   owner_id=owner_id)
     except MuseAuthError as exc:
         store.mark(acc_id, False, str(exc), owner_id=owner_id)
@@ -630,10 +726,9 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False,
 def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                      timeout: int, account_id: str | None,
                      owner_id: str = ADMIN_OWNER, authority_version=None, job=None,
-                     final_only: bool = False):
-    """在独立线程中执行 chat_stream 并持有 GEN_LOCK，通过 Queue 往外吐。
-    无论下游客户端何时断连、异常或超时，stop_event + finally 块保证 100% 立即释放 GEN_LOCK，绝不死锁。
-    若首字前遇到单账号 VM 卡死或会话异常，自动切换下一个健康账号重试一次。"""
+                     final_only: bool = False,
+                     reference_images: list[str] | None = None):
+    """Acquire a generation slot before the account lease; release both after cleanup."""
     import queue
     job = job or OutstandingJob(owner_id, authority_version)
     q = queue.Queue(maxsize=100)
@@ -703,7 +798,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     for chunk in engine.chat_stream(
                         cur_cookies, prompt, cur_exp, timeout,
                         account_id=cur_id, stop_event=stop_event,
-                        **({'final_only': True} if final_only else {})
+                        **({'final_only': True} if final_only else {}),
+                        **({'reference_images': reference_images} if reference_images else {})
                     ):
                         yielded = True
                         emit(("data", chunk))
@@ -793,6 +889,8 @@ class VideoRequest(BaseModel):
     prompt: str
     model: str = "muse-video"
     duration: int | None = None
+    # edit：按要求修改参考视频（不续拍）；extend：接着参考视频结尾往下拍；不填按描述自动判断
+    video_mode: str | None = None
     size: str | None = None
     aspect_ratio: str | None = None
     resolution: str | None = None
@@ -1004,7 +1102,9 @@ def _describe_kinds(kinds: list[str]) -> str:
 # 工作台提示词用 [图N] / [视频N] / [音频N] 指代素材，按同类顺序编号（与上传顺序一致）。
 # muse 不认识这些标记，所以把「标记 -> 第几个附件」写进提示词。
 _KIND_TOKENS = {"image": "图", "video": "视频", "audio": "音频", "document": "文档"}
-_REFERENCE_TOKEN = re.compile(r"\[(?:图|视频|音频|文档)\d+\]")
+# Muse Video 2 / Image 2 官方写法：@Image1 / @Video1 / @Audio1（按类型、按上传顺序编号）
+_KIND_TAGS = {"image": "Image", "video": "Video", "audio": "Audio"}
+_REFERENCE_TOKEN = re.compile(r"\[(?:图|视频|音频|文档)\d+\]|@(?:Image|Video|Audio)\d+", re.I)
 
 
 def _reference_legend(kinds: list[str]) -> str:
@@ -1012,7 +1112,9 @@ def _reference_legend(kinds: list[str]) -> str:
     parts = []
     for index, kind in enumerate(kinds, 1):
         seen[kind] += 1
-        parts.append(f"[{_KIND_TOKENS[kind]}{seen[kind]}] 是第 {index} 个附件（{_KIND_LABELS[kind][1]}）")
+        tag = _KIND_TAGS.get(kind)
+        label = f"[{_KIND_TOKENS[kind]}{seen[kind]}]" + (f" / @{tag}{seen[kind]}" if tag else "")
+        parts.append(f"{label} 是第 {index} 个附件（{_KIND_LABELS[kind][1]}）")
     return "附件对照：" + "，".join(parts)
 
 def build_image_prompt(r: ImageRequest, kinds: list[str] | None = None) -> str:
@@ -1068,12 +1170,49 @@ def _content_text(content) -> str:
                 t = item.get("type")
                 if t in (None, "text", "input_text", "output_text"):
                     parts.append(str(item.get("text") or ""))
-                elif t == "image_url":
+                elif t in ("image_url", "input_image"):
                     parts.append("[图片]")
             elif isinstance(item, str):
                 parts.append(item)
         return "\n".join(p for p in parts if p)
     return str(content)
+
+
+def chat_images(messages: list[ChatMessage]) -> list[str]:
+    """收集用户消息里的图片引用（Data URL / http(s) / Base64），供真实上传给 Muse。
+
+    客户端每轮都会重发整段历史，所以按内容去重；超过 Muse 的附件上限时保留最新的
+    N 张（越早的图越可能已经过时，纯文本里仍留 [图片] 占位符保持上下文连贯）。
+    """
+    refs: list[str] = []
+    for m in messages:
+        if (m.role or "").strip().lower() != "user":
+            continue
+        content = m.content
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if t not in ("image_url", "input_image"):
+                continue
+            value = item.get("image_url")
+            if isinstance(value, dict):
+                value = value.get("url")
+            if isinstance(value, str) and value.strip():
+                refs.append(value.strip())
+    seen, unique = set(), []
+    for ref in refs:
+        key = hashlib.sha256(ref.encode()).hexdigest()
+        if key not in seen:
+            seen.add(key)
+            unique.append(ref)
+    if len(unique) > MAX_REFERENCE_IMAGES:
+        log.warning("对话图片 %d 张超过上限，只上传最新的 %d 张",
+                    len(unique), MAX_REFERENCE_IMAGES)
+        unique = unique[-MAX_REFERENCE_IMAGES:]
+    return unique
 
 
 def build_chat_prompt(messages: list[ChatMessage]) -> str:
@@ -1249,11 +1388,76 @@ def parse_tool_calls(text: str) -> tuple[list[dict] | None, str]:
     return None, text
 
 
+# Muse Video 2：单段 4–30 秒，6 种画幅（官方 2026-12-16）
+VIDEO_MIN_SECONDS, VIDEO_MAX_SECONDS = 4, 30
+VIDEO_RATIOS = {"21:9": 21 / 9, "16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1.0, "3:4": 3 / 4, "9:16": 9 / 16}
+_RATIO_WORDS = {
+    "9:16": ("9:16", "9/16", "portrait", "vertical", "竖屏"),
+    "16:9": ("16:9", "16/9", "landscape", "horizontal", "横屏"),
+    "21:9": ("21:9", "21/9", "ultrawide", "ultra-wide", "cinema", "超宽"),
+    "1:1": ("1:1", "1/1", "square", "正方形", "方形"),
+    "4:3": ("4:3", "4/3"),
+    "3:4": ("3:4", "3/4"),
+}
+# 9:16 / 16:9 的写法沿用旧版（已长期验证），其余 4 种是 v1.6.17 新增
+VIDEO_RATIO_TEXT = {
+    "21:9": ("21:9超宽银幕横屏", "21:9 ultra-wide cinematic landscape video，宽高比约 2.33:1，严禁生成竖屏"),
+    "4:3": ("4:3横向", "4:3 landscape video，宽略大于高，严禁生成竖屏或 16:9 宽屏"),
+    "1:1": ("1:1正方形", "1:1 square video，宽高完全相等，严禁生成横屏或竖屏"),
+    "3:4": ("3:4竖向", "3:4 portrait video，高略大于宽，严禁生成横屏或 9:16 全屏竖版"),
+}
+
+
+def video_ratio(aspect_ratio: str | None, size: str | None) -> str | None:
+    """把 aspect_ratio / size 归到 Muse Video 2 支持的 6 种画幅；WxH 尺寸按最接近的比例；认不出返回 None。"""
+    for text in ((aspect_ratio or "").strip().lower(), (size or "").strip().lower()):
+        if not text:
+            continue
+        for ratio in ("21:9", "16:9", "9:16", "4:3", "3:4", "1:1"):
+            if any(word in text for word in _RATIO_WORDS[ratio]):
+                return ratio
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*[x×*:/]\s*(\d+(?:\.\d+)?)$", text)
+        if m and float(m.group(2)) > 0:
+            value = float(m.group(1)) / float(m.group(2))
+            return min(VIDEO_RATIOS, key=lambda k: abs(VIDEO_RATIOS[k] - value))
+    return None
+
+
+def video_seconds(duration: int | None) -> int:
+    """时长收紧到 Muse Video 2 的 4–30 秒（不填默认 6 秒）。"""
+    try:
+        value = int(duration) if duration else 6
+    except (TypeError, ValueError):
+        value = 6
+    return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
+
+
+def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
+    """有参考视频时说明它的用途。官方指南：编辑要写明 Edit @Video1, do not continue it，否则常被当成续拍。"""
+    if "video" not in kinds:
+        return ""
+    m = (mode or "").strip().lower()
+    if m in ("edit", "restyle", "编辑"):
+        return ("这是视频编辑任务：直接编辑 @Video1（[视频1]），不要接着它往下拍（Edit @Video1, do not continue it）；"
+                "按下面的要求修改，场景、动作、镜头运动和节奏跟随 @Video1")
+    if m in ("extend", "continue", "续拍", "延长"):
+        return ("这是视频续拍任务：接着 @Video1（[视频1]）的最后一帧无缝往下拍（Continue seamlessly from the end of @Video1），"
+                "人物、服装、场景、光线和声音保持一致，不要重复 @Video1 已有的内容")
+    return ""
+
+
+def videos_first(refs: list[str], kinds: list[str]) -> tuple[list[str], list[str]]:
+    """编辑模式把参考视频排到最前面：muse.ai 会把第一个附件当作底片 / 起始画面。"""
+    order = sorted(range(len(refs)), key=lambda i: 0 if kinds[i] == "video" else 1)
+    return [refs[i] for i in order], [kinds[i] for i in order]
+
+
 def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
     user_prompt = r.prompt.strip()
     ar = (r.aspect_ratio or "").strip().lower()
     sz = (r.size or "").strip().lower()
-    dur = r.duration or 6
+    dur = video_seconds(r.duration)
+    ratio = video_ratio(r.aspect_ratio, r.size)
     refs = _video_references(r)
     has_ref = bool(refs)
     kinds = kinds or ["image"] * len(refs)
@@ -1276,16 +1480,25 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
             "基于我本次上传的参考图片附件作为第一帧参考图（严禁使用历史图片或任何其他图像，"
             "必须严格以我当前刚刚上传并附带在此处的这张图片为起始帧）")
 
+    mode_note = video_mode_instruction(r.video_mode, kinds)
+    if mode_note:
+        reference_instruction = f"{reference_instruction}；{mode_note}"
     gen_word = "图生视频" if all(k == "image" for k in kinds) else "视频"
-    is_vertical = any(k in ar or k in sz for k in ("9:16", "9/16", "portrait", "竖屏", "720x1280", "1080x1920"))
+    is_vertical = ratio == "9:16"
 
     parts = []
-    if is_vertical:
+    if ratio in VIDEO_RATIO_TEXT:
+        zh, en = VIDEO_RATIO_TEXT[ratio]
+        if has_ref:
+            parts.append(f"{reference_instruction}：生成一个严格{zh}{gen_word}（{en}，时长严格为 {dur} 秒）：{user_prompt}")
+        else:
+            parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个严格{zh}视频（{en}，时长严格为 {dur} 秒）：{user_prompt}")
+    elif is_vertical:
         if has_ref:
             parts.append(f"{reference_instruction}：生成一个严格9:16竖屏手机满屏的动态{gen_word}（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或黑边，时长严格为 {dur} 秒）：{user_prompt}")
         else:
             parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个严格9:16竖屏手机满屏视频（9:16 vertical portrait video，720x1280，高大于宽的手机全屏竖版画面，严禁生成横屏或带有左右黑边，保持垂直构图，时长严格为 {dur} 秒）：{user_prompt}")
-    elif any(k in ar or k in sz for k in ("16:9", "16/9", "landscape", "横屏", "1280x720", "1920x1080")):
+    elif ratio == "16:9":
         if has_ref:
             parts.append(f"{reference_instruction}：生成一个16:9宽屏横屏{gen_word}（16:9 widescreen landscape video，时长严格为 {dur} 秒）：{user_prompt}")
         else:
@@ -1296,6 +1509,10 @@ def build_video_prompt(r: VideoRequest, kinds: list[str] | None = None) -> str:
         else:
             parts.append(f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）：生成一个视频（时长严格为 {dur} 秒）：{user_prompt}")
 
+    # 2026-12-13 起 muse 助手在会话没有 MuseGate 视频连接时会先问「要不要改用内置通道」，
+    # 没人回答就一直不出片。这里直接给出授权，避免每次都卡在确认环节（引擎仍会自动点选项兜底）。
+    parts.append("通道要求：请直接使用 Muse 内置通道按上述 brief 生成并交付成品视频文件，"
+                 "无需再向我确认通道或 MuseGate 连接，也不要只记待生成清单")
     if r.resolution:
         parts.append(f"画质规格：{r.resolution}")
     if r.extra:
@@ -1422,15 +1639,22 @@ def _sync_cookies(acc_id: str, owner_id: str = ADMIN_OWNER) -> dict:
         if not acc:
             return {"synced": 0}
         cur = dict(acc.get("cookies") or {})
-        new_vals = {k: v["value"] for k, v in live.items() if v.get("value")}
-        # 有效期要「合并」而不是「覆盖」：会话 cookie 读回的 expires 是 -1，
-        # 若整体覆盖会把原有有效期记录清空（实测踩过这个坑）。
+        new_vals = {k: v["value"] for k, v in live.items()
+                    if v.get("value") and k not in EPHEMERAL_AUTH_COOKIES}
+        # 有效期要「合并」而不是「覆盖」：核心认证 cookie 仅在值实际发生轮换或原先无记录时才采信浏览器读回的 expires
+        _CORE_AUTH_KEYS = {"hatch_sess", "hatch_vml", "__Host-hatch_one_tap",
+                           "hatch_native_auth_device", "hatch_gw"}
         exps = dict(acc.get("cookies_exp") or {})
-        exps.update({k: v["expires"] for k, v in live.items()
-                     if _pos(v.get("expires"))})
+        for k, v in live.items():
+            if k in EPHEMERAL_AUTH_COOKIES or not _pos(v.get("expires")):
+                continue
+            if k in _CORE_AUTH_KEYS and k in exps and cur.get(k) == v.get("value"):
+                continue
+            exps[k] = int(v["expires"])
         changed = sum(1 for k, v in new_vals.items() if cur.get(k) != v)
-        store.update_account(acc_id, owner_id=owner_id, cookies={**cur, **new_vals},
-                             cookies_exp=exps, synced_at=int(time.time()))
+        merged_ck, merged_exp = clean_auth_cookies({**cur, **new_vals}, exps)
+        store.update_account(acc_id, owner_id=owner_id, cookies=merged_ck,
+                             cookies_exp=merged_exp, synced_at=int(time.time()))
         updated = store.get_account(acc_id, owner_id=owner_id) or {}
         return {"synced": len(new_vals), "changed": changed,
                 "expires_at": updated.get("expires_at")}
@@ -1624,7 +1848,8 @@ class ReservedStreamingResponse(StreamingResponse):
 
         self.job = job
         self._reserved_iterator = Iterator()
-        super().__init__(self._reserved_iterator, media_type="text/event-stream", headers=_SSE_HEADERS)
+        super().__init__(self._reserved_iterator, media_type="text/event-stream",
+                         headers=_usage_headers(_SSE_HEADERS))
 
     async def __call__(self, scope, receive, send):
         try:
@@ -1689,6 +1914,15 @@ def _run_generation_reserved(prompt, kind, timeout, account_id, on_progress,
     _generation_callback(on_queue, queued)
     if not acquired:
         raise MuseGenerationError("排队时限已到，尚未开始生成；请稍后重试或调整独立排队时限")
+    if (kind == "video" and not account_id and not getattr(job, "idempotent", False)
+            and VIDEO_HEDGE and _overload_recent()
+            and _idle_account_count("video", owner_id=owner_id) >= 2
+            and GEN_LOCK.acquire(blocking=False)):
+        # Both slots now belong to the two parallel attempts, which release them.
+        return _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image,
+                                      reference_images, on_acquired, on_account, on_queue,
+                                      on_error, queued, queue_timeout,
+                                      owner_id=owner_id, job=job)
     try:
         job.check()
         return _run_generation_locked(prompt, kind, timeout, account_id,
@@ -1701,12 +1935,97 @@ def _run_generation_reserved(prompt, kind, timeout, account_id, on_progress,
         GEN_LOCK.release()
 
 
+def _idle_account_count(kind: str | None = None, owner_id: str = ADMIN_OWNER) -> int:
+    now = time.time()
+    with ACCOUNT_POOL.cond:
+        busy = set(ACCOUNT_POOL.busy_accounts)
+    return sum(1 for a in store.accounts
+               if a.get("owner_id") == owner_id
+               and a.get("enabled", True) and a.get("cookies")
+               and a.get("ok") is not False
+               and a.get("id") not in busy
+               and (kind != "video" or (a.get("video_cooldown_until") or 0) <= now))
+
+
+def _hedge_error(errors: list[BaseException]) -> BaseException:
+    """Report the failure that tells the caller the most."""
+    real = [e for e in errors if not isinstance(e, MuseCancelledError)] or errors
+    for kind in (MuseModelRefusalError, MuseQuotaExhaustedError, MuseServiceBusyError):
+        for exc in real:
+            if isinstance(exc, kind):
+                return exc
+    return real[0]
+
+
+def _run_generation_hedged(prompt, kind, timeout, on_progress, reference_image, reference_images,
+                           on_acquired, on_account, on_queue, on_error, queued, queue_timeout,
+                           owner_id: str = ADMIN_OWNER, job=None):
+    """Run one video on two accounts at once; the first delivered video wins.
+
+    The caller already holds two GEN_LOCK slots; each branch releases one.
+    """
+    results: "queue.Queue[tuple[int, bool, Any]]" = queue.Queue()
+    stops = [threading.Event(), threading.Event()]
+    once = threading.Lock()
+    acquired_sent = [False]
+    best_progress = [0]
+
+    def acquired_once():
+        with once:
+            if acquired_sent[0]:
+                return
+            acquired_sent[0] = True
+        _generation_callback(on_acquired)
+
+    def progress_max(value):
+        with once:
+            if value <= best_progress[0]:
+                return
+            best_progress[0] = value
+        _generation_callback(on_progress, value)
+
+    def branch(index: int):
+        try:
+            res = _run_generation_locked(
+                prompt, kind, timeout, None, progress_max, reference_image, reference_images,
+                owner_id=owner_id, job=job,
+                on_acquired=acquired_once, on_account=on_account,
+                on_queue=on_queue if index == 0 else None,
+                on_error=on_error, queued=queued if index == 0 else 0.0,
+                queue_timeout=queue_timeout if index == 0 else VIDEO_HEDGE_LEASE_TIMEOUT,
+                stop_event=stops[index])
+            results.put((index, True, res))
+        except BaseException as exc:  # noqa: BLE001 - reported to the waiting caller
+            results.put((index, False, exc))
+        finally:
+            GEN_LOCK.release()
+
+    log.warning("【并行生成】muse.ai 近 %.0f 分钟内出现过载，本次视频同时在 2 个账号上生成，先出片者为准",
+                VIDEO_HEDGE_WINDOW / 60)
+    for index in range(2):
+        threading.Thread(target=branch, args=(index,), daemon=True,
+                         name=f"muse-hedge-{index}").start()
+    errors: list[BaseException] = []
+    for _ in range(2):
+        index, ok, value = results.get()
+        if ok:
+            stops[1 - index].set()
+            log.info("【并行生成】第 %d 路先出片（账号 %s），已取消另一路", index + 1, value[1])
+            return value
+        errors.append(value)
+    raise _hedge_error(errors)
+
+
 def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    deadline=None, owner_id: str = ADMIN_OWNER, job=None, on_acquired=None, on_account=None,
-                    on_queue=None, on_error=None, queued=0.0, queue_timeout=None) -> tuple[dict, str | None]:
+                    deadline=None, owner_id: str = ADMIN_OWNER, job=None,
+                    on_acquired=None, on_account=None,
+                    on_queue=None, on_error=None, queued=0.0, queue_timeout=None,
+                    stop_event: threading.Event | None = None) -> tuple[dict, str | None]:
+    def cancelled() -> bool:
+        return stop_event is not None and stop_event.is_set()
     if queue_timeout is None:
         queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
 
@@ -1726,31 +2045,69 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 deadline += waited
             _generation_callback(on_queue, queued)
 
-    cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True)
+    tried_ids: set[str] = set()
+    cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True, kind=kind)
     if deadline is None:
         deadline = time.monotonic() + max(1, timeout)
     last_exc = None
     try:
         if on_acquired:
             on_acquired()
-        for attempt in range(1 if getattr(job, "idempotent", False) else 2):
+        # Idempotent jobs allow a single attempt; ordinary failures allow 2 attempts;
+        # quota exhaustion gets up to QUOTA_RETRIES instant failovers onto fresh accounts;
+        # global 503 gets BUSY_RETRIES after a pause.
+        idempotent_job = bool(getattr(job, "idempotent", False))
+        attempt_limit = 1 if idempotent_job else 2
+        busy_used, quota_used, attempt, first_busy = 0, 0, -1, None
+        while True:
+            attempt += 1
+            busy = isinstance(last_exc, MuseServiceBusyError)
+            quota_hit = isinstance(last_exc, MuseQuotaExhaustedError)
+            if busy:
+                first_busy = first_busy or last_exc
+            if not idempotent_job and busy and busy_used < BUSY_RETRIES:
+                busy_used += 1
+                attempt_limit += 1
+            if not idempotent_job and quota_hit and not account_id and quota_used < QUOTA_RETRIES:
+                quota_used += 1
+                attempt_limit += 1
+            if attempt >= attempt_limit:
+                break
+            if cancelled():
+                raise MuseCancelledError("另一路并行生成已先出片，本路已取消")
             # Preserve the original failure, including a refusal at the deadline boundary.
             if isinstance(last_exc, MuseModelRefusalError) or time.monotonic() >= deadline:
                 if last_exc is not None:
-                    raise last_exc
+                    break
                 raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
+            if quota_hit and deadline - time.monotonic() < 60:
+                break
+            if busy:
+                if deadline - time.monotonic() < BUSY_RETRY_DELAY + BUSY_RETRY_MIN_REMAINING:
+                    break
+                log.warning("Muse 媒体服务暂时不可用，%.0f 秒后第 %d 次重试", BUSY_RETRY_DELAY, attempt + 1)
+                if stop_event is not None:
+                    if stop_event.wait(BUSY_RETRY_DELAY):
+                        raise MuseCancelledError("另一路并行生成已先出片，本路已取消")
+                else:
+                    time.sleep(BUSY_RETRY_DELAY)
             if attempt > 0:
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
+                    if not busy:
+                        tried_ids.add(old_id)
                     ACCOUNT_POOL.release(old_id)
                 cur_acc = None
                 try:
-                    alt = lease(rotate=True, force_rotate=True)
-                except (MuseAuthError, MuseGenerationError):
-                    raise last_exc
+                    alt = lease(rotate=True, force_rotate=True, kind=kind,
+                                extra_exclude=None if busy else tried_ids)
+                except (MuseAuthError, MuseGenerationError) as lease_err:
+                    raise (lease_err if isinstance(lease_err, MuseQuotaExhaustedError) else last_exc)
                 cur_acc = alt
-                if not alt or (old_id and alt["id"] == old_id):
+                if not alt or (old_id and alt["id"] == old_id and not busy):
                     break
+                if quota_hit:
+                    log.info("【额度换号】原账号 %s 已冷却，自动切换新账号 %s 继续生成", old_id, cur_acc["id"])
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
                 if job:
@@ -1772,6 +2129,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     reference_image = refs[0]
                 elif len(refs) > 1:
                     engine_kwargs["reference_images"] = refs
+                if stop_event is not None:
+                    engine_kwargs["stop_event"] = stop_event
                 if job:
                     job.check()
                 engine._ensure_local().media_owner = owner_id
@@ -1783,37 +2142,72 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 finally:
                     engine._ensure_local().media_owner = None
                 store.mark(cur_acc["id"], True, "", owner_id=owner_id)
+                if kind == "video":
+                    store.record_video_success(cur_acc["id"])
                 _sync_cookies(cur_acc["id"], owner_id=owner_id)
                 return res, cur_acc["id"]
             except StorageQuotaExceeded:
                 raise
-            except MuseAuthError as exc:
-                last_exc = exc
-                store.mark(cur_acc["id"], False, str(exc), owner_id=owner_id)
-                engine.close_current_page()
-            except MuseProxyError as exc:
-                last_exc = exc
-                store.touch_keepalive(cur_acc["id"], None, f"代理异常: {str(exc)[:160]}",
-                                      owner_id=owner_id)
-                engine.close_current_page()
-            except MuseGenerationError as exc:
-                last_exc = exc
-                store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:60]}",
-                           owner_id=owner_id)
-                try:
-                    engine.reset_thread()
-                except Exception:
-                    pass
-            except Exception as exc:
-                engine.close_current_page()
-                last_exc = MuseGenerationError(f"生成失败: {exc}")
+            except Exception as exc:  # noqa: BLE001 - dispatched below
+                if cancelled():
+                    raise MuseCancelledError("另一路并行生成已先出片，本路已取消") from exc
+                if isinstance(exc, MuseServiceBusyError):
+                    _note_overload()
+                last_exc = _record_generation_failure(cur_acc, exc, kind=kind, owner_id=owner_id)
             _generation_callback(on_error, str(last_exc))
+        # A retry that only ran out of time says less than the outage that caused it.
+        if first_busy is not None and not isinstance(last_exc, (MuseServiceBusyError, MuseModelRefusalError,
+                                                                 MuseAuthError)):
+            raise first_busy
         raise last_exc
     finally:
         if cur_acc:
             ACCOUNT_POOL.release(cur_acc.get("id"))
         engine.close_current_page()
         _clear_account_proxy()
+
+
+def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video",
+                               owner_id: str = ADMIN_OWNER) -> Exception:
+    """Book one failed attempt against its account and return the error to keep."""
+    if isinstance(exc, MuseAuthError):
+        store.mark(cur_acc["id"], False, str(exc), owner_id=owner_id)
+        engine.close_current_page()
+        return exc
+    if isinstance(exc, MuseProxyError):
+        store.touch_keepalive(cur_acc["id"], None, f"代理异常: {str(exc)[:160]}", owner_id=owner_id)
+        engine.close_current_page()
+        return exc
+    if isinstance(exc, MuseQuotaExhaustedError):
+        if kind == "video":
+            until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="quota")
+            log.warning("【额度冷却】账号 %s 触发 24h 视频额度上限，已自动冷却至 %s",
+                        cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
+        else:
+            store.mark(cur_acc["id"], True, f"额度受限: {str(exc)[:180]}", owner_id=owner_id)
+        try:
+            engine.reset_thread()
+        except Exception:
+            pass
+        return exc
+    if isinstance(exc, MuseGenerationError):
+        if kind == "video" and "等待生成超时" in str(exc):
+            v_cnt = len(store._prune_video_ts(cur_acc))
+            if v_cnt >= store.VIDEO_TIMEOUT_HIGH_USAGE or not _overload_recent():
+                until = store.mark_video_cooldown(cur_acc["id"], str(exc), mode="timeout")
+                log.warning("【超时冷却】账号 %s 视频生成超时，已自动冷却至 %s",
+                            cur_acc["id"], time.strftime("%H:%M", time.localtime(until)))
+            else:
+                store.mark(cur_acc["id"], True, f"过载期间任务超时: {str(exc)[:180]}", owner_id=owner_id)
+        else:
+            store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:200]}", owner_id=owner_id)
+        try:
+            engine.reset_thread()
+        except Exception:
+            pass
+        return exc
+    engine.close_current_page()
+    return MuseGenerationError(f"生成失败: {exc}")
 
 
 # ------------------------- 基础接口 -------------------------
@@ -2327,8 +2721,11 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
     owner_id = _owner(principal)
     ref_images = await asyncio.to_thread(
         _prepare_reference_images, _video_references(req), owner_id)
+    kinds = _reference_kinds(ref_images)
+    if (req.video_mode or "").strip().lower() in ("edit", "restyle", "编辑"):
+        ref_images, kinds = videos_first(ref_images, kinds)
 
-    prompt = build_video_prompt(req, _reference_kinds(ref_images))
+    prompt = build_video_prompt(req, kinds)
     timeout = req.timeout or CFG.video_timeout
     with IMAGE_TASK_LOCK:
         active = [task for task in store.tasks.values()
@@ -3143,6 +3540,29 @@ def render_video_project(pid: str, req: Submission, principal=Depends(auth)):
     return _project_view(pid, principal)
 
 
+@app.get("/v1/videos/{task_id}/content")
+@app.head("/v1/videos/{task_id}/content")
+def get_video_content(task_id: str, principal=Depends(auth)):
+    """OpenAI Videos 兼容取片：把任务结果作为 video/mp4 流返回。"""
+    owner_id = _owner(principal)
+    t = store.get_task(task_id, owner_id=owner_id)
+    if not t:
+        raise HTTPException(404, "task 不存在")
+    if t.get("kind") and t.get("kind") != "video":
+        raise HTTPException(404, "该任务不是视频任务")
+    result = t.get("result") if isinstance(t.get("result"), dict) else {}
+    url = t.get("url") or result.get("url") or ""
+    name = result.get("filename") or os.path.basename(str(url).split("?", 1)[0])
+    name = os.path.basename(str(name or ""))
+    if not name or not valid_media_name(name) or store.media_owner(name) != owner_id:
+        raise HTTPException(404, "该任务还没有可用的视频文件")
+    path = os.path.join(CFG.media_dir, name)
+    if not os.path.isfile(path):
+        raise HTTPException(404, "文件不存在")
+    return FileResponse(path, media_type="video/mp4", filename=name,
+                        headers={"Cache-Control": "private, no-store"})
+
+
 # ------------------------- 对话（OpenAI 兼容） -------------------------
 def _sse(obj: dict) -> str:
     return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
@@ -3162,6 +3582,33 @@ def _want_usage(stream_options) -> bool:
     if isinstance(stream_options, dict):
         return bool(stream_options.get("include_usage"))
     return False
+
+
+_CJK_CHARS = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+_ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+
+def estimate_tokens(text: str | None) -> int:
+    """粗估 token：CJK 字符每字 1 个，其余每 4 个字符 1 个（向上取整）。不是真实计量。"""
+    if not text:
+        return 0
+    cjk = len(_CJK_CHARS.findall(text))
+    return cjk + -(-(len(text) - cjk) // 4)
+
+
+def _chat_usage(prompt: str, completion: str) -> dict:
+    """MUSE2API_ESTIMATE_USAGE=1 时返回估算用量，否则保持原来的全 0。"""
+    if not CFG.estimate_usage:
+        return dict(_ZERO_USAGE)
+    p, c = estimate_tokens(prompt), estimate_tokens(completion)
+    return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
+
+
+def _usage_headers(headers: dict | None = None) -> dict:
+    out = dict(headers or {})
+    if CFG.estimate_usage:
+        out["X-Muse2api-Usage"] = "estimated"
+    return out
 
 
 def _pace_text(text: str, chunk_size: int = 2, delay: float = 0.012):
@@ -3188,7 +3635,7 @@ _SSE_HEADERS = {
 
 
 @app.post("/v1/chat/completions")
-async def chat_completions(req: ChatRequest, principal=Depends(auth)):
+async def chat_completions(req: ChatRequest, principal=Depends(auth), response: Response = None):
     """OpenAI 兼容的对话接口 —— 各类智能体客户端都能接。
 
     说明：muse.ai 网页是**自动路由**的 agent，界面上没有模型选择器，所有请求
@@ -3212,9 +3659,13 @@ async def chat_completions(req: ChatRequest, principal=Depends(auth)):
         # 紧贴用户消息之前，模型对末尾指令的遵守度明显更高。
         prompt = prompt + "\n\n" + tool_note
 
+    owner_id = _owner(principal)
+    # 图片先校验/归一成 Data URL（非法或超限直接 400），纯文本时这里什么都不做。
+    refs = chat_images(req.messages)
+    images = await asyncio.to_thread(_prepare_reference_images, refs, owner_id) if refs else []
+
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    owner_id = _owner(principal)
     acc = store.pick_account(rotate=True, owner_id=owner_id)
     if not acc:
         if _PLANNING_DIAGNOSTICS.get():
@@ -3243,9 +3694,18 @@ async def chat_completions(req: ChatRequest, principal=Depends(auth)):
                 # 握手建立瞬间立即发送 role: assistant 首包，让下游客户端秒级捕获光标
                 yield _sse(_chat_chunk(cid, created, model, {"role": "assistant"}))
 
-                stream_gen = safe_chat_stream(cookies, prompt, expires, timeout,
-                                              account_id=acc_id, owner_id=owner_id,
-                                              authority_version=(principal or {}).get("key_version"), job=job)
+                raw_out: list[str] = []
+
+                def _tee(gen):
+                    for piece in gen:
+                        raw_out.append(piece)
+                        yield piece
+
+                stream_gen = _tee(safe_chat_stream(
+                    cookies, prompt, expires, timeout,
+                    account_id=acc_id, owner_id=owner_id,
+                    authority_version=(principal or {}).get("key_version"), job=job,
+                    reference_images=images))
                 if not tool_note:
                     for chunk in stream_gen:
                         for piece in _pace_text(chunk):
@@ -3289,7 +3749,7 @@ async def chat_completions(req: ChatRequest, principal=Depends(auth)):
                     yield _sse({"id": cid, "object": "chat.completion.chunk",
                                 "created": created, "model": model,
                                 "choices": [],
-                                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
+                                "usage": _chat_usage(prompt, "".join(raw_out))})
                 yield "data: [DONE]\n\n"
                 store.mark(acc_id, True, "", owner_id=owner_id)
             except MuseAuthError as exc:
@@ -3307,10 +3767,11 @@ async def chat_completions(req: ChatRequest, principal=Depends(auth)):
         return ReservedStreamingResponse(sync_stream(), job)
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout,
-                                        account_id=acc_id, owner_id=owner_id,
-                                              authority_version=(principal or {}).get("key_version"), job=job,
-                                              final_only=True))
+        return "".join(safe_chat_stream(
+            cookies, prompt, expires, timeout,
+            account_id=acc_id, owner_id=owner_id,
+            authority_version=(principal or {}).get("key_version"), job=job,
+            final_only=True, reference_images=images))
 
     try:
         text = await asyncio.shield(asyncio.create_task(asyncio.to_thread(run)))
@@ -3319,7 +3780,9 @@ async def chat_completions(req: ChatRequest, principal=Depends(auth)):
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
-    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage = _chat_usage(prompt, text)
+    if response is not None:
+        response.headers.update(_usage_headers())
     if tool_note:
         calls, rest = parse_tool_calls(text)
         if calls:
@@ -3359,6 +3822,8 @@ def _responses_messages(req: ResponsesRequest) -> list[ChatMessage]:
                                         content=item.get("content")))
             elif itype == "input_text":
                 msgs.append(ChatMessage(role="user", content=item.get("text")))
+            elif itype == "input_image":              # 顶层图片输入项
+                msgs.append(ChatMessage(role="user", content=[item]))
             elif itype == "function_call_output":
                 msgs.append(ChatMessage(role="user", content="【工具执行结果】\n"
                                         + str(item.get("output") or "")))
@@ -3373,19 +3838,24 @@ def _sse_event(event: str, data: dict) -> str:
 
 
 @app.post("/v1/responses")
-async def responses_api(req: ResponsesRequest, principal=Depends(auth)):
+async def responses_api(req: ResponsesRequest, principal=Depends(auth), response: Response = None):
     """OpenAI Responses API —— 新版 Codex 默认走这个端点。
 
     只实现 Codex 实际用到的子集：文本进 → 文本出（含流式事件）。
     muse.ai 不会返回结构化的 tool_calls，关于工具调用的边界见 README。
     """
-    prompt = build_chat_prompt(_responses_messages(req))
+    messages = _responses_messages(req)
+    prompt = build_chat_prompt(messages)
     if not prompt:
         raise HTTPException(400, "input 为空")
 
+    owner_id = _owner(principal)
+    # 同 /v1/chat/completions：input_image 走真实的图片上传，纯文本零开销。
+    refs = chat_images(messages)
+    images = await asyncio.to_thread(_prepare_reference_images, refs, owner_id) if refs else []
+
     model = resolve_model(req.model, default="muse-spark")
     timeout = int(req.timeout or CFG.chat_timeout)
-    owner_id = _owner(principal)
     acc = store.pick_account(rotate=True, owner_id=owner_id)
     if not acc:
         raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
@@ -3397,14 +3867,16 @@ async def responses_api(req: ResponsesRequest, principal=Depends(auth)):
 
     def envelope(status: str, text: str = "") -> dict:
         done = status == "completed"
+        u = _chat_usage(prompt, text) if done else _ZERO_USAGE
         return {"id": rid, "object": "response", "created_at": created,
                 "status": status, "model": model,
                 "output": [{"type": "message", "id": mid, "role": "assistant",
                             "status": "completed" if done else "in_progress",
                             "content": ([{"type": "output_text", "text": text,
                                           "annotations": []}] if text else [])}],
-                "usage": {"input_tokens": 0, "output_tokens": 0,
-                          "total_tokens": 0}}
+                "usage": {"input_tokens": u["prompt_tokens"],
+                          "output_tokens": u["completion_tokens"],
+                          "total_tokens": u["total_tokens"]}}
 
     job = OutstandingJob(owner_id, (principal or {}).get("key_version"))
     if req.stream:
@@ -3423,9 +3895,11 @@ async def responses_api(req: ResponsesRequest, principal=Depends(auth)):
                     "part": {"type": "output_text", "text": "",
                              "annotations": []}})
                 full = ""
-                for chunk in safe_chat_stream(cookies, prompt, expires, timeout,
-                                              account_id=acc_id, owner_id=owner_id,
-                                              authority_version=(principal or {}).get("key_version"), job=job):
+                for chunk in safe_chat_stream(
+                        cookies, prompt, expires, timeout,
+                        account_id=acc_id, owner_id=owner_id,
+                        authority_version=(principal or {}).get("key_version"), job=job,
+                        reference_images=images):
                     full += chunk
                     yield _sse_event("response.output_text.delta", {
                         "type": "response.output_text.delta", "item_id": mid,
@@ -3450,10 +3924,11 @@ async def responses_api(req: ResponsesRequest, principal=Depends(auth)):
         return ReservedStreamingResponse(sync_stream(), job)
 
     def run() -> str:
-        return "".join(safe_chat_stream(cookies, prompt, expires, timeout,
-                                        account_id=acc_id, owner_id=owner_id,
-                                              authority_version=(principal or {}).get("key_version"), job=job,
-                                              final_only=True))
+        return "".join(safe_chat_stream(
+            cookies, prompt, expires, timeout,
+            account_id=acc_id, owner_id=owner_id,
+            authority_version=(principal or {}).get("key_version"), job=job,
+            final_only=True, reference_images=images))
 
     try:
         text = await asyncio.shield(asyncio.create_task(asyncio.to_thread(run)))
@@ -3462,7 +3937,175 @@ async def responses_api(req: ResponsesRequest, principal=Depends(auth)):
     except MuseGenerationError as exc:
         raise HTTPException(502, str(exc))
 
+    if response is not None:
+        response.headers.update(_usage_headers())
     return envelope("completed", text)
+
+
+class AnthropicMessagesRequest(BaseModel):
+    model: str = "claude-3-5-sonnet-20241022"
+    messages: list[dict] = Field(default_factory=list)
+    system: Any = None
+    max_tokens: int | None = 4096
+    stream: bool = False
+    temperature: float | None = None
+    tools: list[dict] | None = None
+
+
+@app.post("/v1/messages")
+async def anthropic_messages(req: AnthropicMessagesRequest, principal=Depends(auth), response: Response = None):
+    """Anthropic Messages API 兼容端点 —— 仅支持纯文本对话（含流式事件）。"""
+    system_text = ""
+    if isinstance(req.system, str):
+        system_text = req.system.strip()
+    elif isinstance(req.system, list):
+        parts = []
+        for item in req.system:
+            if isinstance(item, dict) and item.get("text"):
+                parts.append(str(item["text"]))
+            elif isinstance(item, str):
+                parts.append(item)
+        system_text = "\n".join(parts).strip()
+
+    turns = []
+    for m in req.messages:
+        role = (m.get("role") or "").strip().lower()
+        content = m.get("content")
+        text = ""
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text_blocks = []
+            for block in content:
+                if isinstance(block, dict):
+                    if block.get("type") == "text":
+                        text_blocks.append(str(block.get("text") or ""))
+                    elif block.get("type") == "tool_result":
+                        content_sub = block.get("content")
+                        if isinstance(content_sub, list):
+                            sub_texts = [str(x.get("text") or "") for x in content_sub if isinstance(x, dict)]
+                            text_blocks.append("【工具结果】\n" + "\n".join(sub_texts))
+                        else:
+                            text_blocks.append("【工具结果】\n" + str(content_sub or ""))
+                    elif block.get("type") == "tool_use":
+                        text_blocks.append(f"【调用工具 {block.get('name')}】: {json.dumps(block.get('input') or {}, ensure_ascii=False)}")
+                elif isinstance(block, str):
+                    text_blocks.append(block)
+            text = "\n".join(text_blocks)
+        if text.strip():
+            turns.append((role, text.strip()))
+
+    full_parts = []
+    if system_text:
+        full_parts.append(f"【系统设定】\n{system_text}\n")
+    for r, t in turns:
+        r_name = "User" if r == "user" else "Assistant"
+        full_parts.append(f"{r_name}: {t}")
+    prompt = "\n\n".join(full_parts)
+    if not turns or not prompt:
+        raise HTTPException(400, "messages 为空")
+
+    model = resolve_model(req.model, default="muse-spark")
+    owner_id = _owner(principal)
+    acc = store.pick_account(rotate=True, owner_id=owner_id)
+    if not acc:
+        raise HTTPException(400, "没有可用账号，请先在管理页面导入 cookie")
+
+    msg_id = "msg_" + uuid.uuid4().hex[:24]
+    acc_id, cookies, expires = acc["id"], acc["cookies"], acc.get("cookies_exp")
+    timeout = int(CFG.chat_timeout)
+    job = OutstandingJob(owner_id, (principal or {}).get("key_version"))
+
+    if req.stream:
+        def sync_stream():
+            try:
+                start_usage = _chat_usage(prompt, "")
+                yield _sse_event("message_start", {
+                    "type": "message_start",
+                    "message": {
+                        "id": msg_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [],
+                        "model": model,
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "usage": {
+                            "input_tokens": start_usage["prompt_tokens"],
+                            "output_tokens": 0,
+                        },
+                    },
+                })
+                yield _sse_event("content_block_start", {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                })
+                raw_out: list[str] = []
+                for chunk in safe_chat_stream(
+                        cookies, prompt, expires, timeout,
+                        account_id=acc_id, owner_id=owner_id,
+                        authority_version=(principal or {}).get("key_version"), job=job):
+                    raw_out.append(chunk)
+                    for piece in _pace_text(chunk):
+                        yield _sse_event("content_block_delta", {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "text_delta", "text": piece},
+                        })
+                yield _sse_event("content_block_stop", {"type": "content_block_stop", "index": 0})
+                final_usage = _chat_usage(prompt, "".join(raw_out))
+                yield _sse_event("message_delta", {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": final_usage["completion_tokens"]},
+                })
+                yield _sse_event("message_stop", {"type": "message_stop"})
+            except MuseAuthError as exc:
+                yield _sse_event("error", {"type": "error", "error": {"type": "authentication_error", "message": str(exc)}})
+            except MuseGenerationError as exc:
+                yield _sse_event("error", {"type": "error", "error": {"type": "api_error", "message": str(exc)}})
+            except Exception as exc:  # noqa: BLE001
+                log.warning("anthropic messages 流式失败: %s", exc)
+                yield _sse_event("error", {"type": "error", "error": {"type": "api_error", "message": str(exc)}})
+            finally:
+                job.release()
+
+        return ReservedStreamingResponse(sync_stream(), job)
+
+    def run_anthropic() -> str:
+        try:
+            return "".join(safe_chat_stream(
+                cookies, prompt, expires, timeout,
+                account_id=acc_id, owner_id=owner_id,
+                authority_version=(principal or {}).get("key_version"), job=job,
+                final_only=True))
+        finally:
+            job.release()
+
+    try:
+        text = await asyncio.shield(asyncio.create_task(asyncio.to_thread(run_anthropic)))
+    except MuseAuthError as exc:
+        raise HTTPException(401, str(exc))
+    except MuseGenerationError as exc:
+        raise HTTPException(502, str(exc))
+
+    usage = _chat_usage(prompt, text)
+    if response is not None:
+        response.headers.update(_usage_headers())
+    return {
+        "id": msg_id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": usage["prompt_tokens"],
+            "output_tokens": usage["completion_tokens"],
+        },
+    }
 
 
 @app.get("/v1/media/{name}")
@@ -3855,6 +4498,14 @@ async def query_quota(aid: str, principal=Depends(auth)):
         raise HTTPException(502, f"额度查询失败: {exc}") from exc
 
 
+@app.post("/admin/accounts/{aid}/clear-cooldown")
+async def clear_account_cooldown(aid: str, _=Depends(auth)):
+    if not store.get_account(aid):
+        raise HTTPException(404, "账号不存在")
+    store.clear_video_cooldown(aid)
+    return {"ok": True}
+
+
 @app.post("/admin/quota")
 async def query_any_quota(principal=Depends(auth)):
     """用当前最久未用的可用账号查一次额度（同池账号共享同一 muse.ai 计划的
@@ -4139,7 +4790,8 @@ def _probe_account_sync(aid: str, check_quota: bool = False,
                 synced_at=int(time.time()),
             )
             vm_state = res.get("vm_state") or "RUNNING"
-            store.touch_keepalive(aid, True, f"会话有效 · 自动保活 (VM: {vm_state})",
+            ot_note = "免密续签30天 · " if res.get("one_tap_renewed") else ""
+            store.touch_keepalive(aid, True, f"会话有效 · {ot_note}自动保活 (VM: {vm_state})",
                                   owner_id=owner_id)
             quota = acc.get("quota")
             if check_quota and GEN_LOCK.acquire(blocking=False):
@@ -4158,6 +4810,7 @@ def _probe_account_sync(aid: str, check_quota: bool = False,
                 finally:
                     GEN_LOCK.release()
             updated = store.get_account(aid, owner_id=owner_id) or {}
+            updated_exp = updated.get("cookies_exp") or {}
             return {
                 "ok": True,
                 "id": aid,
@@ -4165,7 +4818,10 @@ def _probe_account_sync(aid: str, check_quota: bool = False,
                 "vm_id": res.get("vm_id"),
                 "vm_state": vm_state,
                 "wake_ok": res.get("wake_ok"),
+                "one_tap_renewed": bool(res.get("one_tap_renewed")),
                 "expires_at": updated.get("expires_at"),
+                "sess_expires_at": updated_exp.get("hatch_sess"),
+                "onetap_expires_at": updated_exp.get("__Host-hatch_one_tap"),
                 "quota": quota,
             }
     except HTTPException as exc:
@@ -4213,6 +4869,7 @@ async def run_keepalive_all(force: bool = False, owner_id: str = ADMIN_OWNER,
                 needs_run = (
                     force
                     or not last_ka
+                    or bool(a.get("one_tap_due"))
                     or ((now - last_ka) > 6 * 3600 and
                         (not exp_at or exp_at - now < 36 * 3600 or
                          a.get("ok") is not True))
@@ -4270,10 +4927,49 @@ def _warmup_browser_sync():
         GEN_LOCK.release()
 
 
+def _cleanup_storage_sync() -> dict:
+    """定期回收残留临时下载目录，并按可选 MUSE2API_MEDIA_RETENTION_DAYS 清理超期媒体文件。"""
+    now = time.time()
+    removed_temp = 0
+    removed_media = 0
+    dl_ttl = getattr(CFG, "download_temp_ttl", 7200) or 7200
+    if os.path.isdir(CFG.download_dir):
+        for name in os.listdir(CFG.download_dir):
+            p = os.path.join(CFG.download_dir, name)
+            try:
+                if now - os.stat(p).st_mtime > dl_ttl:
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        os.remove(p)
+                    removed_temp += 1
+            except OSError:
+                pass
+    retention_days = getattr(CFG, "media_retention_days", 0) or 0
+    if retention_days > 0 and os.path.isdir(CFG.media_dir):
+        cutoff = now - retention_days * 86400
+        for name in os.listdir(CFG.media_dir):
+            p = os.path.join(CFG.media_dir, name)
+            try:
+                if os.path.isfile(p) and os.stat(p).st_mtime < cutoff:
+                    os.remove(p)
+                    _clear_media_thumbnail(name)
+                    removed_media += 1
+            except OSError:
+                pass
+    if removed_temp or removed_media:
+        log.info("【存储回收】已清理临时下载目录 %d 项，超期媒体 %d 项", removed_temp, removed_media)
+    return {"removed_temp": removed_temp, "removed_media": removed_media}
+
+
 async def _keepalive_loop():
-    """后台常驻守护任务：每 15 分钟轮询一次账号健康状态并保持 VM 热备，同时静默同步仓库更新。"""
-    log.info("【自动保活守护进程】已启动，检测周期: 15 分钟")
+    """后台常驻守护任务：每 15 分钟轮询一次账号健康状态（48h VM 保活 + 30d One-Tap 免密续签）。"""
+    log.info("【自动保活守护进程】已启动，检测周期: 15 分钟（已启用 One-Tap 30d/90d 自动免密续签）")
     await asyncio.sleep(1)
+    try:
+        await asyncio.to_thread(_cleanup_storage_sync)
+    except Exception:
+        pass
     try:
         await asyncio.to_thread(_check_update_sync, True)
     except Exception:
@@ -4282,7 +4978,14 @@ async def _keepalive_loop():
         await asyncio.to_thread(_warmup_browser_sync)
     except Exception as e:  # noqa: BLE001
         log.warning("【浏览器预热】异常: %s", e)
+    tick = 0
     while True:
+        tick += 1
+        if tick % 4 == 0:
+            try:
+                await asyncio.to_thread(_cleanup_storage_sync)
+            except Exception:
+                pass
         try:
             await asyncio.to_thread(_check_update_sync, True)
         except Exception:
@@ -4332,7 +5035,7 @@ TRACKED_REPO_PATHS = [
     "generation_timing.py", "thumbnails.py", "GENERATION_QUEUE.md", "VERSION_REPORTING.md",
     "admin.html", "README.md", "version.json", "requirements.txt",
     "Dockerfile", "docker-compose.yml", ".env.example", ".gitignore",
-    "LICENSE", "extension", "deploy", "tools",
+    "LICENSE", "extension", "deploy", "tools", "web",
 ]
 _UPDATE_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 
@@ -4602,11 +5305,14 @@ async def admin_repo_push(payload: dict = Body(default={}), _=Depends(admin_auth
         if st.stdout.strip():
             c_res = _git(["commit", "-m", msg])
             if c_res.returncode != 0:
-                raise HTTPException(500, f"Git commit 失败: {c_res.stderr or c_res.stdout}")
+                err_c = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@",
+                               (c_res.stderr or c_res.stdout or "").strip())
+                raise HTTPException(500, f"Git commit 失败: {err_c[:300]}")
             committed = True
         p_res = _git(["push", "origin", "HEAD:main"], timeout=60)
         if p_res.returncode != 0:
-            err = (p_res.stderr or p_res.stdout or "").strip()
+            err = re.sub(r"x-access-token:[^@\s]+@", "x-access-token:***@",
+                         (p_res.stderr or p_res.stdout or "").strip())
             raise HTTPException(500, f"Git push 失败: {err[:300]}")
         _UPDATE_CACHE["ts"] = 0.0
         status = _check_update_sync(force=True)
@@ -4629,6 +5335,8 @@ async def _startup():
         if task.get("kind") in ("image", "video") and task.get("status") in ("queued", "processing"):
             store.update_task(task["id"], owner_id=task.get("owner_id", ADMIN_OWNER),
                               status="unknown", error="Generation interrupted; outcome uncertain. Do not resubmit.")
+    if _seed_overload_from_tasks(list(store.tasks.values())):
+        log.warning("【并行生成】最近的任务遇到过 muse.ai 过载，视频将先按并行模式生成")
     if not CFG.api_key:
         import secrets
         new_key = "m2a_" + secrets.token_hex(24)
