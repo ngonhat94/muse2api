@@ -25,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     fonts-wqy-zenhei \
     fonts-freefont-ttf \
+    libatomic1 \
     procps \
     tini \
     curl \
@@ -41,6 +42,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY *.py admin.html version.json ./
 COPY deploy/ ./deploy/
 COPY extension/ ./extension/
+COPY hpt/ ./hpt/
 COPY tools/ ./tools/
 
 # 创建持久化数据目录

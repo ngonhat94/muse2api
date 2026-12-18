@@ -9,3 +9,4 @@ pillow>=10
 
 yt-dlp==2026.10.26
 yt-dlp-ejs==0.8.0
+playwright>=1.40

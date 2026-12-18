@@ -1,0 +1,552 @@
+"""Tenant-isolated Affiliate Hot-Product Tracker + UGC Model Video Studio service."""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from hpt import browser as hpt_browser
+from hpt import report as hpt_report
+from hpt.models import finalise, link_cross_platform, new_row
+from hpt.store import Store as HotStore
+from hpt.util import hours_since
+
+ALLOWED_COUNTRIES = ('VN', 'TH', 'ID', 'PH', 'MY', 'SG', 'US')
+ALLOWED_ASPECTS = ('9:16', '16:9', '1:1', '3:4', '4:3', '21:9')
+ALLOWED_DURATIONS = (10, 15, 20, 30)
+
+MODEL_PRESETS: list[dict[str, str]] = [
+    {
+        'id': 'cozy_home_ugc',
+        'label': 'Nữ UGC tại nhà sáng (Giống mẫu Facebook)',
+        'summary': 'Nữ trẻ Việt Nam tóc búi cao mái thưa, ánh sáng cửa sổ tự nhiên, bối cảnh bếp/nhà sáng có cây xanh, phong cách review chân thật.',
+        'subject_en': (
+            'a cheerful, pretty young Vietnamese woman in her early 20s with fair natural glowing skin, '
+            'soft peachy blush, hair styled in a casual messy high bun with soft face-framing wispy bangs, '
+            'wearing a tasteful pastel blush-pink satin camisole top with delicate white lace trim'
+        ),
+        'setting_en': (
+            'a bright, airy modern home kitchen interior with a frosted window on the left letting in soft natural morning daylight, '
+            'lush green trailing pothos plants on warm wooden shelves in the soft-focus background, clean light-toned neutral walls'
+        ),
+        'voice_en': 'a clear, cheerful young Vietnamese female voice in a quiet bright room',
+    },
+    {
+        'id': 'beauty_vanity_ugc',
+        'label': 'Nữ Review Góc Trang Điểm / Skincare',
+        'summary': 'Nữ trẻ thanh lịch bên bàn trang điểm gọn gàng, ánh sáng mềm mịn, cực hợp mỹ phẩm, phụ kiện và đồ làm đẹp.',
+        'subject_en': (
+            'a radiant young Vietnamese woman in her early 20s with clean dewy makeup, soft wavy shoulder-length hair pinned slightly back, '
+            'wearing a clean cream knit top'
+        ),
+        'setting_en': (
+            'a tidy sunlit modern bedroom vanity desk with soft window light, neutral ceramic organizer, small mirror and warm minimalist decor in soft focus'
+        ),
+        'voice_en': 'a warm, expressive young Vietnamese female voice in a quiet room',
+    },
+    {
+        'id': 'modern_office_ugc',
+        'label': 'Review Văn Phòng / Gia Dụng / Công Nghệ',
+        'summary': 'Phong cách gọn gàng, đáng tin cậy tại bàn làm việc sáng sủa; hợp đồ gia dụng thông minh, phụ kiện tech và đồ ăn vặt văn phòng.',
+        'subject_en': (
+            'a friendly, confident young Vietnamese woman in her mid-20s with neatly tied ponytail, light natural makeup, '
+            'wearing a crisp light-beige casual button-down shirt'
+        ),
+        'setting_en': (
+            'a bright minimalist modern workspace desk beside a sunlit window, indoor plant and wooden shelf neatly arranged in the soft background'
+        ),
+        'voice_en': 'a clear, confident young Vietnamese female voice with natural conversational pacing',
+    },
+    {
+        'id': 'male_lifestyle_ugc',
+        'label': 'Nam Reviewer Năng Động',
+        'summary': 'Nam trẻ Việt Nam ăn mặc tối giản, nói dứt khoát, phù hợp đồ công nghệ, thể thao, phụ kiện nam và đồ tiện ích.',
+        'subject_en': (
+            'a friendly, energetic young Vietnamese man in his mid-20s with clean short styled hair, warm genuine smile, '
+            'wearing a crisp neutral off-white crewneck t-shirt'
+        ),
+        'setting_en': (
+            'a bright modern living room with natural daylight from a large window, clean neutral wall and indoor greenery softly blurred behind him'
+        ),
+        'voice_en': 'an energetic, clear young Vietnamese male voice with natural conversational tone',
+    },
+]
+
+MODEL_PRESET_MAP = {p['id']: p for p in MODEL_PRESETS}
+
+
+class TikTokTrackRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    countries: list[str] = Field(default_factory=lambda: ['VN'], min_length=1, max_length=3)
+    periods: list[int] = Field(default_factory=lambda: [7], min_length=1, max_length=2)
+    max_items: int = Field(default=30, ge=5, le=80)
+
+    @field_validator('countries')
+    @classmethod
+    def check_countries(cls, values: list[str]) -> list[str]:
+        out = []
+        for c in values:
+            up = c.strip().upper()
+            if up not in ALLOWED_COUNTRIES:
+                raise ValueError(f'Unsupported country: {c}')
+            if up not in out:
+                out.append(up)
+        return out
+
+    @field_validator('periods')
+    @classmethod
+    def check_periods(cls, values: list[int]) -> list[int]:
+        for p in values:
+            if p not in (7, 30):
+                raise ValueError('periods must contain 7 and/or 30')
+        return list(dict.fromkeys(values))
+
+
+class ManualProductInput(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    title: str = Field(min_length=2, max_length=220)
+    shop: str = Field(default='', max_length=120)
+    price: float | None = Field(default=None, ge=0)
+    currency: str = Field(default='VND', max_length=10)
+    description: str = Field(default='', max_length=2000)
+    url: str = Field(default='', max_length=1000)
+    image: str = Field(default='', max_length=1000)
+    platform: str = Field(default='manual')
+
+    @field_validator('platform')
+    @classmethod
+    def check_platform(cls, value: str) -> str:
+        v = value.strip().lower()
+        if v not in ('manual', 'shopee', 'tiktok'):
+            raise ValueError('platform must be manual, shopee, or tiktok')
+        return v
+
+
+class ShopeeImportInput(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    content: str = Field(min_length=20, max_length=2_000_000)
+    format: str = Field(default='json')
+    keyword: str = Field(default='', max_length=100)
+
+    @field_validator('format')
+    @classmethod
+    def check_format(cls, value: str) -> str:
+        if value not in ('json', 'html'):
+            raise ValueError('format must be json or html')
+        return value
+
+
+class UgcPlanRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    product_name: str = Field(min_length=2, max_length=220)
+    product_description: str = Field(default='', max_length=2500)
+    model_preset: str = Field(default='cozy_home_ugc')
+    aspect_ratio: str = Field(default='9:16')
+    duration: int = Field(default=15)
+    language: str = Field(default='vi')
+    custom_angle: str = Field(default='', max_length=400)
+
+    @field_validator('model_preset')
+    @classmethod
+    def check_preset(cls, value: str) -> str:
+        if value not in MODEL_PRESET_MAP:
+            raise ValueError(f'model_preset must be one of {", ".join(MODEL_PRESET_MAP)}')
+        return value
+
+    @field_validator('aspect_ratio')
+    @classmethod
+    def check_aspect(cls, value: str) -> str:
+        if value not in ALLOWED_ASPECTS:
+            raise ValueError(f'aspect_ratio must be one of {", ".join(ALLOWED_ASPECTS)}')
+        return value
+
+    @field_validator('duration')
+    @classmethod
+    def check_duration(cls, value: int) -> int:
+        if not 4 <= value <= 30:
+            raise ValueError('duration must be between 4 and 30 seconds')
+        return value
+
+    @field_validator('language')
+    @classmethod
+    def check_lang(cls, value: str) -> str:
+        if value not in ('vi', 'en'):
+            raise ValueError('language must be vi or en')
+        return value
+
+
+def capability() -> dict[str, Any]:
+    return {
+        'available': True,
+        'playwright_ready': hpt_browser.have_playwright(),
+        'browser_found': bool(hpt_browser.find_browser()),
+        'countries': list(ALLOWED_COUNTRIES),
+        'aspect_ratios': list(ALLOWED_ASPECTS),
+        'durations': list(ALLOWED_DURATIONS),
+        'model_presets': [
+            {'id': p['id'], 'label': p['label'], 'summary': p['summary']}
+            for p in MODEL_PRESETS
+        ],
+    }
+
+
+def _safe_json_extract(text: str) -> dict[str, Any]:
+    cleaned = re.sub(r'^```(?:json)?\s*|\s*```$', '', text.strip(), flags=re.IGNORECASE | re.MULTILINE)
+    start = cleaned.find('{')
+    end = cleaned.rfind('}')
+    if start < 0 or end <= start:
+        raise ValueError('No JSON object found')
+    return json.loads(cleaned[start:end + 1])
+
+
+def build_ugc_prompts(
+    *,
+    product_name: str,
+    product_description: str,
+    dialogue: str,
+    model_preset_id: str,
+    aspect_ratio: str,
+    duration: int,
+    language: str,
+    has_product_image: bool = True,
+) -> dict[str, str]:
+    preset = MODEL_PRESET_MAP.get(model_preset_id, MODEL_PRESETS[0])
+    clean_name = ' '.join(product_name.split()).strip()
+    clean_desc = ' '.join(product_description.split()).strip()[:360]
+    clean_dialogue = ' '.join(dialogue.split()).strip()
+    lang_name = 'Vietnamese' if language == 'vi' else 'English'
+
+    product_ref = (
+        f'the EXACT product "{clean_name}" from @Image1 (faithfully preserving its exact packaging, colors, shape, and label details)'
+        if has_product_image
+        else f'"{clean_name}" ({clean_desc or "clean commercial retail packaging"})'
+    )
+
+    first_frame_prompt = (
+        f'Hyper-realistic {aspect_ratio} candid smartphone UGC review photo. '
+        f'Subject: {preset["subject_en"]}. '
+        f'Setting: {preset["setting_en"]}. '
+        f'Pose: Medium close-up waist-up shot facing directly into the camera with a bright friendly natural smile, mouth slightly open mid-speech. '
+        f'In her/his right hand held clearly near shoulder height facing the lens, they hold {product_ref}. '
+        f'Their left hand is raised slightly near chest level gesturing naturally toward the product. '
+        f'Shot on vertical smartphone front camera, natural skin texture, crisp focus on face and product, realistic daylight, no text overlays, no watermarks.'
+    )
+
+    video_prompt = (
+        f'Use @Image1 as the exact starting frame and preserve the exact same presenter, face, hair, outfit, sunlit room background, '
+        f'and the exact product "{clean_name}" held in their right hand. '
+        f'Single continuous {duration}-second {aspect_ratio} smartphone UGC product review video on a steady front camera, no cuts, no abrupt zoom, no on-screen text overlays. '
+        f'The presenter looks warmly and directly into the lens, blinking naturally, tilting their head gently with lively genuine facial expressions, '
+        f'speaking clearly in natural {lang_name} with accurate lip-sync while keeping the product steady and clearly visible in their right hand '
+        f'(only subtly angling it slightly to catch the daylight without distorting labels) and gesturing naturally with their left hand pointing toward the product as they talk. '
+        f'Spoken {lang_name} dialogue by {preset["voice_en"]} with natural room acoustics and no background music: '
+        f'"{clean_dialogue}"'
+    )
+    return {
+        'first_frame_prompt': first_frame_prompt,
+        'video_prompt': video_prompt,
+    }
+
+
+def fallback_ugc_plan(req: UgcPlanRequest) -> dict[str, Any]:
+    name = ' '.join(req.product_name.split()).strip()
+    desc = ' '.join(req.product_description.split()).strip()
+    short_benefit = desc[:110].rstrip('.,;:') if desc else ''
+    if req.language == 'en':
+        dialogue = (
+            f"If you've been looking for a reliable upgrade, you have to check out {name}! "
+            f"{short_benefit + '. ' if short_benefit else ''}"
+            f"Super practical, great quality for everyday use — grab yours using the link below!"
+        )
+        hook = f'Why everyone is trying {name}'
+    else:
+        if short_benefit:
+            dialogue = (
+                f'Ai đang tìm {name} chuẩn xịn thì xem ngay em này nha! '
+                f'{short_benefit}. Dùng cực kỳ ưng luôn, chốt đơn ngay bên dưới để nhận ưu đãi nhé!'
+            )
+        else:
+            dialogue = (
+                f'Ai đang tìm {name} chất lượng, giá hợp lý thì thử ngay em này nha! '
+                f'Cầm trên tay là thấy xịn liền, dùng hàng ngày siêu tiện lợi — chốt đơn ngay bên dưới nhé!'
+            )
+        hook = f'Review nhanh {name}'
+
+    prompts = build_ugc_prompts(
+        product_name=name,
+        product_description=desc,
+        dialogue=dialogue,
+        model_preset_id=req.model_preset,
+        aspect_ratio=req.aspect_ratio,
+        duration=req.duration,
+        language=req.language,
+    )
+    return {
+        'source': 'template',
+        'product_name': name,
+        'hook': hook,
+        'dialogue': dialogue,
+        'model_preset': req.model_preset,
+        'aspect_ratio': req.aspect_ratio,
+        'duration': req.duration,
+        'language': req.language,
+        **prompts,
+    }
+
+
+def parse_ai_ugc_plan(raw_text: str, req: UgcPlanRequest) -> dict[str, Any]:
+    data = _safe_json_extract(raw_text)
+    dialogue = ' '.join(str(data.get('dialogue') or '').split()).strip()
+    if len(dialogue) < 12:
+        raise ValueError('Dialogue too short')
+    hook = ' '.join(str(data.get('hook') or req.product_name).split()).strip()[:120]
+    prompts = build_ugc_prompts(
+        product_name=req.product_name,
+        product_description=req.product_description,
+        dialogue=dialogue,
+        model_preset_id=req.model_preset,
+        aspect_ratio=req.aspect_ratio,
+        duration=req.duration,
+        language=req.language,
+    )
+    return {
+        'source': 'ai',
+        'product_name': req.product_name,
+        'hook': hook,
+        'dialogue': dialogue,
+        'model_preset': req.model_preset,
+        'aspect_ratio': req.aspect_ratio,
+        'duration': req.duration,
+        'language': req.language,
+        **prompts,
+    }
+
+
+class AffiliateService:
+    """Tenant-isolated Hot Product Tracker storage & collector."""
+
+    def __init__(self, data_dir: str | Path):
+        self.root = Path(data_dir) / 'hot-tracker'
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.meta_lock = threading.RLock()
+        self.track_lock = threading.Lock()
+        self._cc_cache = self.root / '.cc_session.json'
+
+    def _owner_slug(self, owner: str) -> str:
+        return hashlib.sha256(owner.encode('utf-8')).hexdigest()[:24]
+
+    def _db_path(self, owner: str) -> Path:
+        return self.root / f'hot_{self._owner_slug(owner)}.db'
+
+    def _notes_path(self, owner: str) -> Path:
+        return self.root / f'notes_{self._owner_slug(owner)}.json'
+
+    def _load_notes(self, owner: str) -> dict[str, str]:
+        path = self._notes_path(owner)
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_note(self, owner: str, product_id: str, description: str) -> None:
+        if not description.strip():
+            return
+        notes = self._load_notes(owner)
+        notes[product_id] = description.strip()[:2500]
+        self._notes_path(owner).write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    def _serialize_row(self, row: dict[str, Any], notes: dict[str, str]) -> dict[str, Any]:
+        pid = row.get('product_id') or ''
+        return {
+            'product_id': pid,
+            'platform': row.get('platform') or '',
+            'title': row.get('title') or '',
+            'shop': row.get('shop') or '',
+            'price': row.get('price'),
+            'currency': row.get('currency') or 'VND',
+            'rating': row.get('rating'),
+            'reviews': row.get('reviews'),
+            'sold': row.get('sold'),
+            'sold_delta': row.get('sold_delta'),
+            'rank': row.get('rank'),
+            'country': row.get('country') or '',
+            'category': row.get('category') or '',
+            'ads_count': row.get('ads_count'),
+            'ads_ctr': row.get('ads_ctr'),
+            'ads_likes': row.get('ads_likes'),
+            'video_url': row.get('video_url') or '',
+            'landing_page': row.get('landing_page') or '',
+            'image': row.get('image') or '',
+            'url': row.get('url') or row.get('landing_page') or '',
+            'score': row.get('score') or 0,
+            'tags': row.get('tags') or '',
+            'first_seen': row.get('first_seen') or '',
+            'last_seen': row.get('last_seen') or '',
+            'description': notes.get(pid, ''),
+        }
+
+    def list_products(
+        self,
+        owner: str,
+        *,
+        view: str = 'hot',
+        platform: str | None = None,
+        query: str = '',
+        hours: int = 168,
+        limit: int = 40,
+    ) -> dict[str, Any]:
+        with self.meta_lock:
+            store = HotStore(str(self._db_path(owner)))
+            try:
+                rows = store.latest(platform=platform or None, hours=hours if hours > 0 else None)
+                notes = self._load_notes(owner)
+                if query.strip():
+                    q = query.strip().lower()
+                    rows = [
+                        r for r in rows
+                        if q in (r.get('title') or '').lower()
+                        or q in (r.get('shop') or '').lower()
+                        or q in (r.get('category') or '').lower()
+                    ]
+                if view == 'rising':
+                    rows = [r for r in rows if (r.get('sold_delta') or 0) > 0]
+                    rows.sort(key=lambda r: -(r.get('sold_delta') or 0))
+                elif view == 'new':
+                    rows = [r for r in rows if r.get('first_seen') and hours_since(r['first_seen']) <= max(24, hours)]
+                    rows.sort(key=lambda r: -(r.get('score') or 0))
+                else:
+                    rows.sort(key=lambda r: -(r.get('score') or 0))
+                items = [self._serialize_row(r, notes) for r in rows[:limit]]
+                return {'count': len(rows), 'items': items}
+            finally:
+                store.close()
+
+    def add_manual_product(self, owner: str, req: ManualProductInput) -> dict[str, Any]:
+        with self.meta_lock:
+            store = HotStore(str(self._db_path(owner)))
+            try:
+                row = finalise(new_row(
+                    platform=req.platform,
+                    title=req.title,
+                    shop=req.shop or None,
+                    price=req.price,
+                    currency=req.currency,
+                    url=req.url or None,
+                    image=req.image or None,
+                    tags='manual',
+                ))
+                run_id = store.start_run(req.platform, {'manual': True})
+                stored = store.add_rows(run_id, [row])
+                store.finish_run(run_id, len(stored))
+                saved = stored[0]
+                if req.description.strip():
+                    self._save_note(owner, saved['product_id'], req.description)
+                notes = self._load_notes(owner)
+                return self._serialize_row(saved, notes)
+            finally:
+                store.close()
+
+    def import_shopee_capture(self, owner: str, req: ShopeeImportInput) -> dict[str, Any]:
+        import tempfile
+        from hpt.sources import shopee as hpt_shopee
+        if req.format == 'json':
+            try:
+                payload = json.loads(req.content)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(422, f'JSON Shopee không hợp lệ: {exc.msg}') from None
+            rows = hpt_shopee.parse_payload(payload, keyword=req.keyword or None)
+        else:
+            with tempfile.TemporaryDirectory(prefix='muse-shopee-') as tmp_dir:
+                html_file = Path(tmp_dir) / 'page.html'
+                html_file.write_text(req.content, encoding='utf-8')
+                rows = hpt_shopee.parse_html_file(str(html_file))
+        if not rows:
+            raise HTTPException(422, 'Không trích xuất được sản phẩm nào từ dữ liệu Shopee đã nhập')
+        with self.meta_lock:
+            store = HotStore(str(self._db_path(owner)))
+            try:
+                run_id = store.start_run('shopee', {'import': req.format, 'keyword': req.keyword})
+                stored = store.add_rows(run_id, rows)
+                store.finish_run(run_id, len(stored))
+                link_cross_platform(store.latest())
+                notes = self._load_notes(owner)
+                stored.sort(key=lambda r: -(r.get('score') or 0))
+                return {
+                    'imported': len(stored),
+                    'items': [self._serialize_row(r, notes) for r in stored[:40]],
+                }
+            finally:
+                store.close()
+
+    def track_tiktok(self, owner: str, req: TikTokTrackRequest) -> dict[str, Any]:
+        if not self.track_lock.acquire(blocking=False):
+            raise HTTPException(429, 'Đang có phiên săn TikTok Top Ads khác chạy, vui lòng thử lại sau ít giây')
+        try:
+            from hpt.sources import tiktok_ads
+            sess = tiktok_ads.Session(cache_path=str(self._cc_cache), verbose=False)
+            rows = tiktok_ads.collect(
+                countries=req.countries,
+                periods=req.periods,
+                max_items=req.max_items,
+                session=sess,
+            )
+            with self.meta_lock:
+                store = HotStore(str(self._db_path(owner)))
+                try:
+                    run_id = store.start_run('tiktok', req.model_dump())
+                    stored = store.add_rows(run_id, rows)
+                    store.finish_run(run_id, len(stored))
+                    all_latest = store.latest()
+                    cross = link_cross_platform(all_latest)
+                    notes = self._load_notes(owner)
+                    stored.sort(key=lambda r: -(r.get('score') or 0))
+                    return {
+                        'collected': len(stored),
+                        'cross_platform': cross,
+                        'items': [self._serialize_row(r, notes) for r in stored[:40]],
+                    }
+                finally:
+                    store.close()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(502, f'Không lấy được TikTok Top Ads: {exc}') from None
+        finally:
+            self.track_lock.release()
+
+    def delete_product(self, owner: str, product_id: str) -> dict[str, Any]:
+        with self.meta_lock:
+            store = HotStore(str(self._db_path(owner)))
+            try:
+                cur = store.conn.execute('DELETE FROM products WHERE product_id = ?', (product_id,))
+                store.conn.execute('DELETE FROM snapshots WHERE product_id = ?', (product_id,))
+                store.conn.commit()
+                if cur.rowcount == 0:
+                    raise HTTPException(404, 'Không tìm thấy sản phẩm')
+                notes = self._load_notes(owner)
+                if product_id in notes:
+                    notes.pop(product_id, None)
+                    self._notes_path(owner).write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding='utf-8')
+                return {'deleted': True, 'product_id': product_id}
+            finally:
+                store.close()
+
+    def build_report(self, owner: str, days: int = 7, limit: int = 15) -> dict[str, Any]:
+        with self.meta_lock:
+            store = HotStore(str(self._db_path(owner)))
+            try:
+                md, stats = hpt_report.build(store, days=days, limit=limit)
+                return {'markdown': md, 'stats': stats}
+            finally:
+                store.close()

@@ -5,7 +5,7 @@ v=json.loads((root/'version.json').read_text())
 m=json.loads((root/'extension/manifest.json').read_text())
 assert m['version']=='1.1.1'
 # Latest upstream release notes remain intact; extension guidance lives separately.
-assert v['version'] == '1.6.12'
+assert v['version'] == '1.6.17'
 assert v['highlights'] and v['highlights_en']
 guide = (root/'docs/BROWSER_ACCOUNT_IMPORT.md').read_text()
 assert m['version'] in (root/'docs/BROWSER_ACCOUNT_IMPORT.md').read_text()

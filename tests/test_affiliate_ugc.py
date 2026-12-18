@@ -1,0 +1,136 @@
+"""Isolated unit & API regression tests for Affiliate Hot-Product Tracker + UGC Studio."""
+import atexit
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from cryptography.fernet import Fernet
+from fastapi.testclient import TestClient
+
+_TEST_HOME = tempfile.mkdtemp(prefix='muse-affiliate-test-')
+atexit.register(lambda: shutil.rmtree(_TEST_HOME, ignore_errors=True))
+os.environ['MUSE2API_HOME'] = _TEST_HOME
+os.environ['MUSE2API_KEY'] = 'sk-test-affiliate-admin-key-0123456789'
+os.environ['MUSE2API_COOKIE_KEY'] = Fernet.generate_key().decode()
+os.environ['MUSE2API_COOKIE_KEY_FILE'] = ''
+os.environ['MUSE2API_LEDGER_INITIALIZE'] = '1'
+
+import app
+from affiliate_ugc import UgcPlanRequest, fallback_ugc_plan, parse_ai_ugc_plan
+
+
+class AffiliateUgcTests(unittest.TestCase):
+    def test_ugc_plan_parse_and_fallback(self):
+        req = UgcPlanRequest(
+            product_name='Xoài sấy dẻo Shop Mẹ Rô',
+            product_description='95% xoài tươi, không hôi dầu, túi zip 500gr kèm hộp giấy, đổi trả 7 ngày',
+            model_preset='cozy_home_ugc',
+            aspect_ratio='9:16',
+            duration=15,
+            language='vi',
+        )
+        fb = fallback_ugc_plan(req)
+        self.assertEqual(fb['source'], 'template')
+        self.assertIn('Xoài sấy dẻo Shop Mẹ Rô', fb['first_frame_prompt'])
+        self.assertIn('@Image1', fb['first_frame_prompt'])
+        self.assertIn('15-second', fb['video_prompt'])
+        self.assertIn('@Image1', fb['video_prompt'])
+
+        ai_raw = '```json\n{"hook":"Xoài sấy chuẩn vị","dialogue":"Mê ăn vặt thì thử ngay Xoài sấy dẻo Shop Mẹ Rô, 95% xoài tươi cực ngon!"}\n```'
+        parsed = parse_ai_ugc_plan(ai_raw, req)
+        self.assertEqual(parsed['source'], 'ai')
+        self.assertIn('95% xoài tươi', parsed['video_prompt'])
+
+    def test_tenant_isolation_products_import_and_plan_endpoints(self):
+        client = TestClient(app.app)
+        admin = {'Authorization': 'Bearer ' + app.CFG.api_key}
+        u1 = client.post('/admin/users', headers=admin, json={'label': 'Aff U1'}).json()
+        u2 = client.post('/admin/users', headers=admin, json={'label': 'Aff U2'}).json()
+        h1 = {'Authorization': 'Bearer ' + u1['api_key']}
+        h2 = {'Authorization': 'Bearer ' + u2['api_key']}
+
+        self.assertEqual(client.get('/v1/affiliate/capability').status_code, 401)
+        cap = client.get('/v1/affiliate/capability', headers=h1)
+        self.assertEqual(cap.status_code, 200)
+        self.assertIn(15, cap.json()['durations'])
+        self.assertIn(30, cap.json()['durations'])
+        self.assertGreaterEqual(len(cap.json()['model_presets']), 4)
+
+        # U1 adds manual product
+        created = client.post(
+            '/v1/affiliate/products/manual',
+            headers=h1,
+            json={
+                'title': 'Xoài sấy dẻo Shop Mẹ Rô 500gr',
+                'shop': 'Shop Mẹ Rô',
+                'price': 125000.0,
+                'currency': 'VND',
+                'description': '95% xoài tươi, không hôi dầu, có vị dẻo và muối ớt',
+            },
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        pid = created.json()['product_id']
+        self.assertIn('95% xoài tươi', created.json()['description'])
+
+        # U1 imports Shopee JSON payload
+        shopee_payload = {
+            'items': [{
+                'item_basic': {
+                    'itemid': 998877,
+                    'shopid': 112233,
+                    'name': 'Móc dán tường inox chịu lực 10kg',
+                    'price': 1500000000,
+                    'historical_sold': 12500,
+                    'item_rating': {'rating_star': 4.9, 'rating_count': [3200]},
+                    'image': 'abc123',
+                },
+            }],
+        }
+        imp = client.post(
+            '/v1/affiliate/products/import-shopee',
+            headers=h1,
+            json={'format': 'json', 'keyword': 'moc dan tuong', 'content': json.dumps(shopee_payload)},
+        )
+        self.assertEqual(imp.status_code, 200, imp.text)
+        self.assertEqual(imp.json()['imported'], 1)
+
+        # U1 sees 2 products; U2 sees 0 (strict tenant DB isolation!)
+        l1 = client.get('/v1/affiliate/products', headers=h1).json()
+        l2 = client.get('/v1/affiliate/products', headers=h2).json()
+        self.assertEqual(l1['count'], 2)
+        self.assertEqual(l2['count'], 0)
+
+        # Report works for U1
+        rep = client.get('/v1/affiliate/report', headers=h1)
+        self.assertEqual(rep.status_code, 200)
+        self.assertIn('Móc dán tường', rep.json()['markdown'])
+
+        # UGC Plan endpoint falls back cleanly when chat upstream fails
+        with patch.object(app, 'chat_completions', side_effect=RuntimeError('offline')):
+            plan = client.post(
+                '/v1/affiliate/ugc/plan',
+                headers=h1,
+                json={
+                    'product_name': 'Xoài sấy dẻo Shop Mẹ Rô',
+                    'product_description': '95% xoài tươi, không hôi dầu',
+                    'model_preset': 'cozy_home_ugc',
+                    'aspect_ratio': '9:16',
+                    'duration': 15,
+                    'language': 'vi',
+                },
+            )
+        self.assertEqual(plan.status_code, 200, plan.text)
+        self.assertEqual(plan.json()['source'], 'template')
+        self.assertIn('15-second', plan.json()['video_prompt'])
+
+        # U2 cannot delete U1's product; U1 can
+        self.assertEqual(client.delete(f'/v1/affiliate/products/{pid}', headers=h2).status_code, 404)
+        self.assertEqual(client.delete(f'/v1/affiliate/products/{pid}', headers=h1).status_code, 200)
+        self.assertEqual(client.get('/v1/affiliate/products', headers=h1).json()['count'], 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
