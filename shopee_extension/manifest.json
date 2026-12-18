@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Muse Studio — Quét sản phẩm Shopee",
+  "version": "1.0.0",
+  "description": "Tự động bắt danh sách sản phẩm bán chạy khi bạn lướt Shopee trên trình duyệt và gửi 1-click về Muse Studio (Affiliate & UGC).",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "https://shopee.vn/*",
+    "https://*.shopee.vn/*",
+    "https://18610-agq7oogrt4nfem7wmwfcgpvanm.instabox.tech/*",
+    "https://muse.dntrip.xyz/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost:*/*",
+    "http://127.0.0.1:*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://shopee.vn/*", "https://*.shopee.vn/*"],
+      "js": ["inject.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://shopee.vn/*", "https://*.shopee.vn/*"],
+      "js": ["capture_core.js", "bridge.js"],
+      "run_at": "document_start",
+      "world": "ISOLATED"
+    }
+  ],
+  "action": {
+    "default_title": "Muse Studio — Quét sản phẩm Shopee",
+    "default_popup": "popup.html"
+  }
+}

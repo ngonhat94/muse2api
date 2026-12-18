@@ -132,7 +132,7 @@ class ManualProductInput(BaseModel):
 
 class ShopeeImportInput(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
-    content: str = Field(min_length=20, max_length=2_000_000)
+    content: str = Field(min_length=20, max_length=10_000_000)
     format: str = Field(default='json')
     keyword: str = Field(default='', max_length=100)
 
@@ -459,13 +459,42 @@ class AffiliateService:
 
     def import_shopee_capture(self, owner: str, req: ShopeeImportInput) -> dict[str, Any]:
         import tempfile
+        from hpt.models import merge_duplicates
         from hpt.sources import shopee as hpt_shopee
         if req.format == 'json':
             try:
                 payload = json.loads(req.content)
             except json.JSONDecodeError as exc:
                 raise HTTPException(422, f'JSON Shopee không hợp lệ: {exc.msg}') from None
-            rows = hpt_shopee.parse_payload(payload, keyword=req.keyword or None)
+            if isinstance(payload, dict) and isinstance(payload.get('captures'), list):
+                entries = payload['captures']
+            elif isinstance(payload, list) and payload and all(
+                isinstance(e, dict) and 'body' in e for e in payload
+            ):
+                entries = payload
+            else:
+                entries = [{'body': payload, 'keyword': req.keyword}]
+            rows = []
+            for entry in entries:
+                body = entry.get('body') if isinstance(entry, dict) else entry
+                if isinstance(body, str):
+                    try:
+                        body = json.loads(body)
+                    except ValueError:
+                        continue
+                if not isinstance(body, (dict, list)):
+                    continue
+                url_kw, url_cat = hpt_shopee.meta_from_url(
+                    entry.get('url', '') if isinstance(entry, dict) else ''
+                )
+                kw = (
+                    (entry.get('keyword') if isinstance(entry, dict) else '')
+                    or url_kw
+                    or req.keyword
+                    or None
+                )
+                rows.extend(hpt_shopee.parse_payload(body, keyword=kw, category=url_cat))
+            rows = merge_duplicates(rows, 'shopee')
         else:
             with tempfile.TemporaryDirectory(prefix='muse-shopee-') as tmp_dir:
                 html_file = Path(tmp_dir) / 'page.html'
@@ -550,3 +579,22 @@ class AffiliateService:
                 return {'markdown': md, 'stats': stats}
             finally:
                 store.close()
+
+
+def build_shopee_extension_zip(base_dir: str) -> bytes:
+    import io
+    import zipfile
+
+    ext_dir = Path(base_dir) / 'shopee_extension'
+    if not ext_dir.is_dir():
+        raise HTTPException(404, 'Gói extension Shopee chưa được đóng gói trên server')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(ext_dir.rglob('*')):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(ext_dir).as_posix()
+            if '__pycache__' in rel or rel.startswith('.'):
+                continue
+            zf.write(path, f'muse-shopee-extension/{rel}')
+    return buf.getvalue()

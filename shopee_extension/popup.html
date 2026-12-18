@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <title>Muse Studio — Quét Shopee</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 380px;
+      background: #0f1117;
+      color: #f3f4f6;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+    }
+    .wrap { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+    .header { display: flex; align-items: center; justify-content: space-between; }
+    .brand { font-weight: 800; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #10b981; display: inline-block; }
+    .ver { font-size: 11px; color: #9ca3af; background: #1c2030; padding: 2px 7px; border-radius: 999px; }
+    .card {
+      background: #171a24;
+      border: 1px solid #272c3f;
+      border-radius: 12px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .stat-row { display: flex; align-items: baseline; justify-content: space-between; }
+    .stat-num { font-size: 26px; font-weight: 900; color: #10b981; line-height: 1; }
+    .stat-sub { font-size: 12px; color: #9ca3af; }
+    .list {
+      max-height: 168px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .item {
+      background: #11141d;
+      border: 1px solid #23283a;
+      border-radius: 8px;
+      padding: 7px 9px;
+    }
+    .item-title {
+      font-weight: 600;
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .item-meta {
+      margin-top: 3px;
+      font-size: 11px;
+      color: #9ca3af;
+      display: flex;
+      justify-content: space-between;
+    }
+    .price { color: #34d399; font-weight: 700; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    button {
+      border: none;
+      border-radius: 9px;
+      padding: 9px 12px;
+      font-weight: 700;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: #7c5cff; color: #fff; flex: 1; }
+    .btn-primary:hover:not(:disabled) { background: #6b4ce6; }
+    .btn-secondary { background: #23283a; color: #e5e7eb; }
+    .btn-secondary:hover:not(:disabled) { background: #2d3349; }
+    .btn-chip {
+      background: #1e2333;
+      color: #c4b5fd;
+      padding: 4px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      border-radius: 7px;
+    }
+    label.field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: #9ca3af; }
+    input[type="text"], input[type="password"] {
+      background: #0f1117;
+      border: 1px solid #2c3248;
+      color: #f3f4f6;
+      border-radius: 8px;
+      padding: 7px 9px;
+      font-size: 12px;
+      width: 100%;
+    }
+    .toggle { display: flex; align-items: center; gap: 7px; font-size: 12px; color: #d1d5db; cursor: pointer; }
+    .msg {
+      border-radius: 9px;
+      padding: 8px 10px;
+      font-size: 12px;
+      line-height: 1.4;
+      display: none;
+    }
+    .msg.ok { display: block; background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.4); color: #6ee7b7; }
+    .msg.err { display: block; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.4); color: #fca5a5; }
+    .hint { font-size: 11.5px; color: #9ca3af; line-height: 1.45; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div class="brand"><span class="dot"></span> Muse Shopee Capture</div>
+      <span class="ver">v1.0.0</span>
+    </div>
+
+    <div class="card">
+      <div class="stat-row">
+        <div>
+          <span class="stat-num" id="productCount">0</span>
+          <span class="stat-sub"> sản phẩm đã bắt</span>
+        </div>
+        <span class="stat-sub" id="captureCount">0 trang</span>
+      </div>
+      <div id="previewList" class="list"></div>
+      <div id="emptyHint" class="hint">
+        Mở <b>shopee.vn</b> (đã đăng nhập), tìm từ khóa rồi bấm tab <b>Bán chạy</b> hoặc cuộn trang — extension sẽ tự bắt danh sách sản phẩm tại đây.
+      </div>
+      <div class="row">
+        <button id="syncBtn" class="btn-primary">Gửi về Muse Studio</button>
+        <button id="clearBtn" class="btn-secondary">Xóa</button>
+      </div>
+      <label class="toggle">
+        <input type="checkbox" id="autoSync" />
+        <span>Tự động gửi ngay khi đang lướt Shopee</span>
+      </label>
+      <div class="row">
+        <button id="openShopeeBtn" class="btn-chip" type="button">Mở Shopee Bán chạy</button>
+        <button id="openMuseBtn" class="btn-chip" type="button">Mở muse.dntrip.xyz</button>
+      </div>
+    </div>
+
+    <div id="statusMsg" class="msg"></div>
+
+    <div class="card">
+      <div style="font-weight:700;font-size:12.5px;">Kết nối Muse Studio</div>
+      <div class="row">
+        <button id="presetProd" class="btn-chip" type="button">Production (muse.dntrip.xyz)</button>
+        <button id="presetLocal" class="btn-chip" type="button">Local (localhost:18610)</button>
+      </div>
+      <label class="field">
+        <span>Server URL (Backend muse2api)</span>
+        <input id="serverUrl" type="text" placeholder="https://18610-agq7oogrt4nfem7wmwfcgpvanm.instabox.tech" />
+      </label>
+      <label class="field">
+        <span id="apiKeyLabel">API Key Muse Studio</span>
+        <input id="apiKey" type="password" placeholder="Dán API key (chỉ cần lưu 1 lần)" />
+      </label>
+      <button id="saveBtn" class="btn-secondary" type="button">Lưu cấu hình</button>
+      <div id="lastSyncInfo" class="hint"></div>
+    </div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

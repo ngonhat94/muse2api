@@ -43,6 +43,7 @@ COPY *.py admin.html version.json ./
 COPY deploy/ ./deploy/
 COPY extension/ ./extension/
 COPY hpt/ ./hpt/
+COPY shopee_extension/ ./shopee_extension/
 COPY tools/ ./tools/
 
 # 创建持久化数据目录

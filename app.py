@@ -2852,6 +2852,7 @@ from affiliate_ugc import (
     ShopeeImportInput,
     TikTokTrackRequest,
     UgcPlanRequest,
+    build_shopee_extension_zip,
     capability as affiliate_capability,
     fallback_ugc_plan,
     parse_ai_ugc_plan,
@@ -3067,6 +3068,19 @@ def add_affiliate_product_manual(req: ManualProductInput, principal=Depends(auth
     return AFFILIATE.add_manual_product(_owner(principal), req)
 
 
+@app.get('/v1/affiliate/shopee-extension')
+def download_shopee_extension(_=Depends(auth)):
+    data = build_shopee_extension_zip(BASE_DIR)
+    return Response(
+        content=data,
+        media_type='application/zip',
+        headers={
+            'Content-Disposition': 'attachment; filename="muse-shopee-extension.zip"',
+            'Cache-Control': 'no-store',
+        },
+    )
+
+
 @app.post('/v1/affiliate/products/import-shopee')
 def import_affiliate_shopee(req: ShopeeImportInput, principal=Depends(auth)):
     return AFFILIATE.import_shopee_capture(_owner(principal), req)
@@ -3125,7 +3139,7 @@ class ReferenceBodyLimit:
             '/v1/explainer-videos': 64 * 1024,
             '/v1/explainer-videos/plan': 16 * 1024,
             '/v1/affiliate/products/manual': 32 * 1024,
-            '/v1/affiliate/products/import-shopee': 2 * 1024 * 1024 + 4096,
+            '/v1/affiliate/products/import-shopee': 10 * 1024 * 1024 + 8192,
             '/v1/affiliate/track/tiktok': 8 * 1024,
             '/v1/affiliate/ugc/plan': 32 * 1024,
         }

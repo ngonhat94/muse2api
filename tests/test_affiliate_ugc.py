@@ -131,6 +131,90 @@ class AffiliateUgcTests(unittest.TestCase):
         self.assertEqual(client.delete(f'/v1/affiliate/products/{pid}', headers=h1).status_code, 200)
         self.assertEqual(client.get('/v1/affiliate/products', headers=h1).json()['count'], 1)
 
+    def test_shopee_extension_zip_and_multi_capture_bundle(self):
+        import io
+        import zipfile
+
+        client = TestClient(app.app)
+        admin = {'Authorization': 'Bearer ' + app.CFG.api_key}
+        u1 = client.post('/admin/users', headers=admin, json={'label': 'Aff Ext'}).json()
+        h1 = {'Authorization': 'Bearer ' + u1['api_key']}
+
+        # Extension download requires auth
+        self.assertEqual(client.get('/v1/affiliate/shopee-extension').status_code, 401)
+        zres = client.get('/v1/affiliate/shopee-extension', headers=h1)
+        self.assertEqual(zres.status_code, 200)
+        self.assertTrue(zres.headers['content-type'].startswith('application/zip'))
+        with zipfile.ZipFile(io.BytesIO(zres.content)) as zf:
+            names = set(zf.namelist())
+        for req_name in (
+            'muse-shopee-extension/manifest.json',
+            'muse-shopee-extension/inject.js',
+            'muse-shopee-extension/bridge.js',
+            'muse-shopee-extension/capture_core.js',
+            'muse-shopee-extension/background.js',
+            'muse-shopee-extension/popup.html',
+            'muse-shopee-extension/popup.js',
+        ):
+            self.assertIn(req_name, names)
+
+        # Multi-capture bundle from extension (deduped across pages)
+        bundle = {
+            'captures': [
+                {
+                    'url': 'https://shopee.vn/api/v4/search/search_items?keyword=xoai%20say&page=0',
+                    'keyword': 'xoai say',
+                    'body': {
+                        'items': [
+                            {
+                                'item_basic': {
+                                    'itemid': 55501,
+                                    'shopid': 9001,
+                                    'name': 'Xoài sấy dẻo Mẹ Rô 500g',
+                                    'price': 9900000000,
+                                    'historical_sold': 5100,
+                                    'item_rating': {'rating_star': 4.9, 'rating_count': [1200]},
+                                }
+                            }
+                        ]
+                    },
+                },
+                {
+                    'url': 'https://shopee.vn/api/v4/search/search_items?keyword=xoai%20say&page=1',
+                    'keyword': 'xoai say',
+                    'body': {
+                        'items': [
+                            {
+                                'item_basic': {
+                                    'itemid': 55501,
+                                    'shopid': 9001,
+                                    'name': 'Xoài sấy dẻo Mẹ Rô 500g',
+                                    'price': 9900000000,
+                                    'historical_sold': 5100,
+                                }
+                            },
+                            {
+                                'item_basic': {
+                                    'itemid': 55502,
+                                    'shopid': 9002,
+                                    'name': 'Xoài sấy muối ớt 500g',
+                                    'price': 10500000000,
+                                    'historical_sold': 2800,
+                                }
+                            },
+                        ]
+                    },
+                },
+            ]
+        }
+        imp = client.post(
+            '/v1/affiliate/products/import-shopee',
+            headers=h1,
+            json={'format': 'json', 'keyword': '', 'content': json.dumps(bundle)},
+        )
+        self.assertEqual(imp.status_code, 200, imp.text)
+        self.assertEqual(imp.json()['imported'], 2)
+
 
 if __name__ == '__main__':
     unittest.main()
