@@ -215,6 +215,43 @@ class AffiliateUgcTests(unittest.TestCase):
         self.assertEqual(imp.status_code, 200, imp.text)
         self.assertEqual(imp.json()['imported'], 2)
 
+        # Product image auto-fetch is tenant-scoped & blocks private/SSRF URLs
+        u2 = client.post('/admin/users', headers=admin, json={'label': 'Aff Img U2'}).json()
+        h2 = {'Authorization': 'Bearer ' + u2['api_key']}
+        created_img = client.post(
+            '/v1/affiliate/products/manual',
+            headers=h1,
+            json={
+                'title': 'Xoài sấy ảnh thật',
+                'image': 'https://cf.shopee.vn/file/sample_mango_hash',
+            },
+        ).json()
+        pid_img = created_img['product_id']
+        self.assertEqual(
+            client.get('/v1/affiliate/product-image', params={'product_id': pid_img}).status_code,
+            401,
+        )
+        self.assertEqual(
+            client.get('/v1/affiliate/product-image', params={'product_id': pid_img}, headers=h2).status_code,
+            404,
+        )
+        tiny_jpg = b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9'
+        with patch.object(app, 'fetch_safe_product_image', return_value=(tiny_jpg, 'image/jpeg')):
+            img_res = client.get(
+                '/v1/affiliate/product-image',
+                params={'product_id': pid_img},
+                headers=h1,
+            )
+        self.assertEqual(img_res.status_code, 200)
+        self.assertEqual(img_res.headers['content-type'], 'image/jpeg')
+        self.assertEqual(img_res.content, tiny_jpg)
+
+        # SSRF check blocks localhost URLs directly
+        from affiliate_ugc import _assert_public_http_url
+        with self.assertRaises(app.HTTPException) as ctx:
+            _assert_public_http_url('http://127.0.0.1:18610/healthz')
+        self.assertEqual(ctx.exception.status_code, 422)
+
 
 if __name__ == '__main__':
     unittest.main()

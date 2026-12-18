@@ -580,6 +580,123 @@ class AffiliateService:
             finally:
                 store.close()
 
+    def get_product_image_url(self, owner: str, product_id: str) -> str:
+        with self.meta_lock:
+            store = HotStore(str(self._db_path(owner)))
+            try:
+                row = store.conn.execute(
+                    'SELECT image FROM products WHERE product_id = ?',
+                    (product_id,),
+                ).fetchone()
+                if not row or not (row['image'] or '').strip():
+                    raise HTTPException(404, 'Sản phẩm chưa có ảnh đại diện để tải tự động')
+                return str(row['image']).strip()
+            finally:
+                store.close()
+
+
+def _assert_public_http_url(url: str) -> str:
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        raise HTTPException(422, 'URL ảnh sản phẩm không hợp lệ')
+    if parsed.username or parsed.password:
+        raise HTTPException(422, 'URL ảnh sản phẩm không hợp lệ')
+    host = parsed.hostname.strip().lower()
+    if host in ('localhost', 'localhost.localdomain') or host.endswith('.local'):
+        raise HTTPException(422, 'Không cho phép tải ảnh từ địa chỉ nội bộ')
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == 'https' else 80))
+    except socket.gaierror as exc:
+        raise HTTPException(502, f'Không phân giải được tên miền ảnh: {exc}') from None
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise HTTPException(422, 'Không cho phép tải ảnh từ địa chỉ nội bộ')
+    return url
+
+
+def _detect_image_mime(data: bytes) -> str | None:
+    if len(data) < 12:
+        return None
+    if data[:3] == b'\xff\xd8\xff':
+        return 'image/jpeg'
+    if data[:8] == b'\x89PNG\r\n\x1a\n':
+        return 'image/png'
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'image/webp'
+    if data[:6] in (b'GIF87a', b'GIF89a'):
+        return 'image/gif'
+    return None
+
+
+def fetch_safe_product_image(raw_url: str, max_bytes: int = 8 * 1024 * 1024) -> tuple[bytes, str]:
+    import requests
+
+    candidates = [raw_url]
+    if '://cf.shopee.vn/file/' in raw_url:
+        candidates.append(raw_url.replace('://cf.shopee.vn/file/', '://down-vn.img.susercontent.com/file/', 1))
+    elif '://down-vn.img.susercontent.com/file/' in raw_url:
+        candidates.append(raw_url.replace('://down-vn.img.susercontent.com/file/', '://cf.shopee.vn/file/', 1))
+
+    headers = {
+        'User-Agent': (
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+            '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        ),
+        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+    }
+    last_err = 'Không tải được ảnh sản phẩm'
+    for candidate in candidates:
+        _assert_public_http_url(candidate)
+        try:
+            with requests.get(
+                candidate,
+                headers=headers,
+                timeout=15,
+                stream=True,
+                allow_redirects=True,
+            ) as resp:
+                if resp.url and resp.url != candidate:
+                    _assert_public_http_url(resp.url)
+                if resp.status_code != 200:
+                    last_err = f'CDN trả về HTTP {resp.status_code}'
+                    continue
+                chunks = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise HTTPException(413, 'Ảnh sản phẩm quá lớn (>8MB)')
+                    chunks.append(chunk)
+                data = b''.join(chunks)
+                mime = _detect_image_mime(data)
+                if not mime:
+                    last_err = 'Dữ liệu tải về không phải định dạng ảnh hợp lệ'
+                    continue
+                return data, mime
+        except HTTPException:
+            raise
+        except Exception as exc:
+            last_err = str(exc)
+    raise HTTPException(502, f'Không tải được ảnh sản phẩm: {last_err}')
+
 
 def build_shopee_extension_zip(base_dir: str) -> bytes:
     import io

@@ -2855,6 +2855,7 @@ from affiliate_ugc import (
     build_shopee_extension_zip,
     capability as affiliate_capability,
     fallback_ugc_plan,
+    fetch_safe_product_image,
     parse_ai_ugc_plan,
 )
 AFFILIATE = AffiliateService(CFG.data_dir)
@@ -3066,6 +3067,20 @@ def list_affiliate_products(
 @app.post('/v1/affiliate/products/manual', status_code=201)
 def add_affiliate_product_manual(req: ManualProductInput, principal=Depends(auth)):
     return AFFILIATE.add_manual_product(_owner(principal), req)
+
+
+@app.get('/v1/affiliate/product-image')
+def get_affiliate_product_image(product_id: str, principal=Depends(auth)):
+    url = AFFILIATE.get_product_image_url(_owner(principal), product_id)
+    data, mime = fetch_safe_product_image(url)
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={
+            'Cache-Control': 'private, max-age=3600',
+            'X-Content-Type-Options': 'nosniff',
+        },
+    )
 
 
 @app.get('/v1/affiliate/shopee-extension')
