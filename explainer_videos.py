@@ -26,6 +26,18 @@ from typing import Any
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from reelmimic_engine import (
+    ANIMATION_STYLES,
+    ANIMATION_STYLE_MAP,
+    PACINGS,
+    TRANSITIONS,
+    analyze_reference_video,
+    builtin_renderer_ready,
+    compile_reelmimic_html,
+    render_reelmimic_builtin,
+    sanitize_palette,
+)
+
 VISUAL_TEMPLATES = (
     'cosmic_earth_hook',
     'clock_rhythm',
@@ -239,7 +251,10 @@ class ExplainerCreate(BaseModel):
     voice_id: str = Field(default='vi-male')
     bgm: str = Field(default='editorial_pulse')
     burn_captions: bool = Field(default=True)
-    fps: int = Field(default=30, ge=15, le=30)
+    fps: int = Field(default=24, ge=12, le=30)
+    palette: list[str] = Field(default_factory=list, max_length=6)
+    transition: str = Field(default='fade')
+    pacing: str = Field(default='medium')
     acts: list[ExplainerActInput] = Field(min_length=2, max_length=8)
 
     @field_validator('request_id')
@@ -256,8 +271,22 @@ class ExplainerCreate(BaseModel):
     @field_validator('style')
     @classmethod
     def check_style(cls, value: str) -> str:
-        if value != 'kurzgesagt-cosmos':
-            raise ValueError('style must be kurzgesagt-cosmos')
+        if value not in ANIMATION_STYLE_MAP:
+            raise ValueError(f'style must be one of {", ".join(ANIMATION_STYLE_MAP)}')
+        return value
+
+    @field_validator('transition')
+    @classmethod
+    def check_transition(cls, value: str) -> str:
+        if value not in TRANSITIONS:
+            raise ValueError(f'transition must be one of {", ".join(TRANSITIONS)}')
+        return value
+
+    @field_validator('pacing')
+    @classmethod
+    def check_pacing(cls, value: str) -> str:
+        if value not in PACINGS:
+            raise ValueError(f'pacing must be one of {", ".join(PACINGS)}')
         return value
 
     @field_validator('aspect_ratio')
@@ -288,6 +317,11 @@ class ExplainerPlanRequest(BaseModel):
     language: str = Field(default='vi')
     aspect_ratio: str = Field(default='16:9')
     act_count: int = Field(default=5, ge=3, le=6)
+    style: str = Field(default='kurzgesagt-cosmos')
+    pacing: str = Field(default='medium')
+    transition: str = Field(default='fade')
+    palette: list[str] = Field(default_factory=list, max_length=6)
+    reference_title: str = Field(default='', max_length=160)
 
     @field_validator('language')
     @classmethod
@@ -302,6 +336,32 @@ class ExplainerPlanRequest(BaseModel):
         if value not in ('16:9', '9:16'):
             raise ValueError('aspect_ratio must be 16:9 or 9:16')
         return value
+
+    @field_validator('style')
+    @classmethod
+    def check_style(cls, value: str) -> str:
+        if value not in ANIMATION_STYLE_MAP:
+            raise ValueError(f'style must be one of {", ".join(ANIMATION_STYLE_MAP)}')
+        return value
+
+    @field_validator('pacing')
+    @classmethod
+    def check_pacing(cls, value: str) -> str:
+        if value not in PACINGS:
+            raise ValueError(f'pacing must be one of {", ".join(PACINGS)}')
+        return value
+
+    @field_validator('transition')
+    @classmethod
+    def check_transition(cls, value: str) -> str:
+        if value not in TRANSITIONS:
+            raise ValueError(f'transition must be one of {", ".join(TRANSITIONS)}')
+        return value
+
+
+class ExplainerReferenceRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    url: str = Field(min_length=8, max_length=1000)
 
 
 def find_explainer_root() -> Path | None:
@@ -347,17 +407,23 @@ def capability() -> dict[str, Any]:
     root = find_explainer_root()
     has_node = bool(shutil.which('node'))
     has_ffmpeg = bool(shutil.which('ffmpeg') and shutil.which('ffprobe'))
-    available = bool(root and has_node and has_ffmpeg)
+    builtin_ok = builtin_renderer_ready()
+    available = bool(builtin_ok or (root and has_node and has_ffmpeg))
     return {
         'available': available,
         'style': 'kurzgesagt-cosmos',
+        'styles': copy.deepcopy(ANIMATION_STYLES),
+        'transitions': list(TRANSITIONS),
+        'pacings': list(PACINGS),
+        'reference_cloning': True,
         'reference_channel': 'https://www.youtube.com/@kurzgesagt',
         'aspect_ratios': ['16:9', '9:16'],
         'visual_templates': list(VISUAL_TEMPLATES),
         'bgm_styles': list(BGM_STYLES),
         'voices': [dict(id=k, **v) for k, v in VOICES.items()],
         'presets': copy.deepcopy(PRESETS),
-        'engine_ready': bool(root),
+        'engine_ready': bool(root or builtin_ok),
+        'builtin_ready': builtin_ok,
         'node_ready': has_node,
         'ffmpeg_ready': has_ffmpeg,
     }
@@ -1349,9 +1415,21 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     return json.loads(cleaned[start:end + 1])
 
 
-def fallback_plan(topic: str, language: str = 'vi', aspect_ratio: str = '16:9', act_count: int = 5) -> dict[str, Any]:
-    """Deterministic Kurzgesagt-structured outline when AI chat planner is unavailable."""
+def fallback_plan(
+    topic: str,
+    language: str = 'vi',
+    aspect_ratio: str = '16:9',
+    act_count: int = 5,
+    *,
+    style: str = 'kurzgesagt-cosmos',
+    pacing: str = 'medium',
+    transition: str = 'fade',
+    palette: list[str] | None = None,
+) -> dict[str, Any]:
+    """Deterministic ReelMimic/Kurzgesagt-structured outline when AI chat planner is unavailable."""
     clean_topic = ' '.join(topic.split()).strip()[:100]
+    safe_style = style if style in ANIMATION_STYLE_MAP else 'kurzgesagt-cosmos'
+    safe_palette = sanitize_palette(palette, safe_style)
     visuals = ['cosmic_earth_hook', 'clock_rhythm', 'daylight_bird_hill', 'ocean_bulge_cutaway', 'cosmic_finale']
     if act_count == 6:
         visuals.insert(3, 'isometric_climate')
@@ -1372,7 +1450,7 @@ def fallback_plan(topic: str, language: str = 'vi', aspect_ratio: str = '16:9', 
             ('CƠ CHẾ ẨN GIẤU', 'NHỊP VẬN HÀNH', 'Khoan đã!', f'Ẩn sau bề mặt quen thuộc, {clean_topic} vận hành theo những quy luật vật lý đầy bất ngờ.', 'pop'),
             ('TÁC ĐỘNG BẤT NGỜ', 'PHẢN ỨNG DÂY CHUYỀN', 'Nhìn kìa!', f'Chỉ một thay đổi nhỏ cũng đủ tạo ra chuỗi hiệu ứng lan tỏa khắp tự nhiên và đời sống hàng ngày.', 'chime'),
             ('KHI ĐẨY TỚI GIỚI HẠN', 'ĐIỂM BÙNG PHÁT', '', f'Khi đẩy mọi thứ tới cực hạn, các lực tự nhiên va chạm theo cách vượt xa trực giác thông thường.', 'riser'),
-            ('GÓC NHÌN VŨ TRỤ', 'TÓM LẠI', 'Thú vị thật!', f'Hiểu về {clean_topic} cho thấy thế giới quanh ta vừa mong manh vừa kỳ diệu đến nhường nào.', 'chime'),
+            ('GÓC NHÌN MỚI', 'TÓM LẠI', 'Thú vị thật!', f'Hiểu về {clean_topic} cho thấy thế giới quanh ta vừa mong manh vừa kỳ diệu đến nhường nào.', 'chime'),
         ]
 
     acts = []
@@ -1388,7 +1466,10 @@ def fallback_plan(topic: str, language: str = 'vi', aspect_ratio: str = '16:9', 
         })
     return {
         'title': clean_topic,
-        'style': 'kurzgesagt-cosmos',
+        'style': safe_style,
+        'pacing': pacing if pacing in PACINGS else 'medium',
+        'transition': transition if transition in TRANSITIONS else 'fade',
+        'palette': safe_palette,
         'language': language,
         'voice_id': 'en-male' if language == 'en' else 'vi-male',
         'aspect_ratio': aspect_ratio,
@@ -1398,8 +1479,19 @@ def fallback_plan(topic: str, language: str = 'vi', aspect_ratio: str = '16:9', 
     }
 
 
-def parse_ai_plan(raw_text: str, topic: str, language: str, aspect_ratio: str, act_count: int) -> dict[str, Any]:
-    """Validate and sanitize an LLM-generated Kurzgesagt blueprint."""
+def parse_ai_plan(
+    raw_text: str,
+    topic: str,
+    language: str,
+    aspect_ratio: str,
+    act_count: int,
+    *,
+    style: str = 'kurzgesagt-cosmos',
+    pacing: str = 'medium',
+    transition: str = 'fade',
+    palette: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate and sanitize an LLM-generated ReelMimic/Kurzgesagt blueprint."""
     data = _extract_json_object(raw_text)
     raw_acts = data.get('acts')
     if not isinstance(raw_acts, list) or len(raw_acts) < 2:
@@ -1427,9 +1519,13 @@ def parse_ai_plan(raw_text: str, topic: str, language: str, aspect_ratio: str, a
     if len(sanitized_acts) < 2:
         raise ValueError('Planner returned no usable acts')
     title = ' '.join(str(data.get('title') or topic).split())[:120] or topic[:120]
+    safe_style = style if style in ANIMATION_STYLE_MAP else 'kurzgesagt-cosmos'
     return {
         'title': title,
-        'style': 'kurzgesagt-cosmos',
+        'style': safe_style,
+        'pacing': pacing if pacing in PACINGS else 'medium',
+        'transition': transition if transition in TRANSITIONS else 'fade',
+        'palette': sanitize_palette(palette, safe_style),
         'language': language,
         'voice_id': 'en-male' if language == 'en' else 'vi-male',
         'aspect_ratio': aspect_ratio,
@@ -1446,10 +1542,28 @@ def render_explainer_video(
     force_offline_tts: bool = False,
     run_qa: bool = True,
 ) -> dict[str, Any]:
-    """End-to-end deterministic Kurzgesagt pipeline: TTS -> HTML -> readcheck -> -14 LUFS mix -> 1080p MP4."""
+    """End-to-end deterministic 2D animation pipeline (ReelMimic 7 styles + Kurzgesagt)."""
+    style_id = str(spec_input.get('style') or 'kurzgesagt-cosmos')
+    custom_palette = bool(spec_input.get('palette'))
+    custom_transition = (spec_input.get('transition') or 'fade') != 'fade'
     root = find_explainer_root()
-    if not root:
-        raise RuntimeError('Explainer engine unavailable')
+    use_external = bool(
+        root
+        and shutil.which('node')
+        and style_id == 'kurzgesagt-cosmos'
+        and not custom_palette
+        and not custom_transition
+    )
+    if not use_external:
+        if not builtin_renderer_ready():
+            raise RuntimeError('Explainer / ReelMimic 2D engine unavailable on this server')
+        return render_reelmimic_builtin(
+            spec_input,
+            work_dir,
+            voices=VOICES,
+            stage_cb=stage_cb,
+            force_offline_tts=force_offline_tts,
+        )
 
     def mark(stage: str) -> None:
         if stage_cb:

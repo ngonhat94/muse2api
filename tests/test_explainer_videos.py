@@ -172,6 +172,65 @@ class ExplainerVideosTest(unittest.TestCase):
         removed = client.get(f'/v1/explainer-videos/{rid}', headers=h1).json()
         self.assertEqual(removed['status'], 'removed')
 
+    def test_reelmimic_7_styles_html_and_reference_analyze_endpoint(self):
+        from reelmimic_engine import ANIMATION_STYLES, compile_reelmimic_html
+
+        self.assertEqual(len(ANIMATION_STYLES), 7)
+        for st in ANIMATION_STYLES:
+            html_out = compile_reelmimic_html({
+                'title': f'Demo {st["id"]} </script>',
+                'style': st['id'],
+                'aspect_ratio': '9:16',
+                'palette': st['palette'],
+                'transition': st['default_transition'],
+                'duration': 8.0,
+                'burn_captions': True,
+                'acts': [
+                    {'visual': 'cosmic_earth_hook', 'title': 'ACT 1', 'metric': '2X', 'speech_bubble': 'Hi!', 'narration': 'Hello world', 'start': 0.0, 'end': 4.0, 'index': 0},
+                    {'visual': 'daylight_bird_hill', 'title': 'ACT 2', 'metric': 'END', 'speech_bubble': '', 'narration': 'Bye world', 'start': 4.0, 'end': 8.0, 'index': 1},
+                ],
+                'captions': [{'start': 0.2, 'end': 3.5, 'text': 'Xin chào thế giới 2D'}],
+            })
+            self.assertNotIn('Math.random(', html_out)
+            self.assertNotIn('Date.now(', html_out)
+            self.assertNotIn('</script><', html_out)
+            self.assertIn('window.__renderFrame', html_out)
+
+        client = TestClient(app.app)
+        admin = {'Authorization': 'Bearer ' + app.CFG.api_key}
+        u1 = client.post('/admin/users', headers=admin, json={'label': 'ReelMimic U1'}).json()
+        h1 = {'Authorization': 'Bearer ' + u1['api_key']}
+
+        # Auth required on analyze-reference
+        self.assertEqual(
+            client.post('/v1/explainer-videos/analyze-reference', json={'url': 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'}).status_code,
+            401,
+        )
+        fake_bp = {
+            'source': 'video-analysis',
+            'reference_url': 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+            'title': 'Sample Watercolor Anime MV',
+            'duration': 32.0,
+            'detected_shots': 5,
+            'recommended_acts': 5,
+            'avg_shot_sec': 4.2,
+            'pacing': 'medium',
+            'bpm': 104,
+            'aspect_ratio': '16:9',
+            'palette': ['#FAF4E8', '#E9D8C0', '#4A7C8C', '#D97B66', '#2D3A45'],
+            'suggested_style': 'watercolor-story',
+            'transition': 'fade',
+        }
+        with patch.object(app, 'analyze_explainer_reference', return_value=fake_bp):
+            res = client.post(
+                '/v1/explainer-videos/analyze-reference',
+                headers=h1,
+                json={'url': 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'},
+            )
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()['suggested_style'], 'watercolor-story')
+        self.assertEqual(len(res.json()['palette']), 5)
+
 
 if __name__ == '__main__':
     unittest.main()
