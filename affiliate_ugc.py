@@ -658,7 +658,7 @@ def fetch_safe_product_image(raw_url: str, max_bytes: int = 8 * 1024 * 1024) -> 
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
             '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
         ),
-        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        'Accept': 'image/jpeg,image/png,image/webp,*/*;q=0.8',
     }
     last_err = 'Không tải được ảnh sản phẩm'
     for candidate in candidates:
@@ -690,6 +690,17 @@ def fetch_safe_product_image(raw_url: str, max_bytes: int = 8 * 1024 * 1024) -> 
                 if not mime:
                     last_err = 'Dữ liệu tải về không phải định dạng ảnh hợp lệ'
                     continue
+                if mime not in ('image/jpeg', 'image/png'):
+                    try:
+                        import io
+                        from PIL import Image
+                        with Image.open(io.BytesIO(data)) as im:
+                            out = io.BytesIO()
+                            im.convert('RGB').save(out, format='JPEG', quality=92)
+                            data = out.getvalue()
+                            mime = 'image/jpeg'
+                    except Exception:
+                        pass
                 return data, mime
         except HTTPException:
             raise
