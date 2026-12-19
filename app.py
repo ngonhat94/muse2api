@@ -72,6 +72,12 @@ from store import (
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 import vietsub_upload
 from tenant import UserStore
+from agy_cli import (
+    AgyCliManager,
+    AgyConfigUpdate,
+    AgyLoginCompleteRequest,
+    AgyTestRequest,
+)
 from gemini_studio import (
     GeminiConfigUpdate,
     GeminiStudioStore,
@@ -2242,6 +2248,7 @@ from client_config import ClientConfigStore
 
 client_config = ClientConfigStore(os.path.join(CFG.base_dir, 'data', 'client-config.json'))
 GEMINI_STUDIO = GeminiStudioStore(os.path.join(CFG.base_dir, 'data', 'gemini-config.json'))
+AGY_CLI = AgyCliManager(os.path.join(CFG.base_dir, 'data'))
 
 
 @app.get('/public/client-config')
@@ -2283,6 +2290,36 @@ def save_gemini_config(req: GeminiConfigUpdate, _=Depends(admin_auth)):
 @app.post('/admin/gemini-config/test')
 async def test_gemini_config(req: GeminiTestRequest, _=Depends(admin_auth)):
     return await asyncio.to_thread(GEMINI_STUDIO.test_connection, req)
+
+
+@app.get('/admin/agy-config')
+async def get_agy_config(_=Depends(admin_auth)):
+    return JSONResponse(await asyncio.to_thread(AGY_CLI.get_status), headers={'Cache-Control': 'no-store'})
+
+
+@app.post('/admin/agy-config')
+async def save_agy_config(req: AgyConfigUpdate, _=Depends(admin_auth)):
+    return JSONResponse(await asyncio.to_thread(AGY_CLI.update_config, req), headers={'Cache-Control': 'no-store'})
+
+
+@app.post('/admin/agy-config/login/start')
+async def start_agy_login(_=Depends(admin_auth)):
+    return JSONResponse(await asyncio.to_thread(AGY_CLI.start_login), headers={'Cache-Control': 'no-store'})
+
+
+@app.post('/admin/agy-config/login/complete')
+async def complete_agy_login(req: AgyLoginCompleteRequest, _=Depends(admin_auth)):
+    return JSONResponse(await asyncio.to_thread(AGY_CLI.complete_login, req), headers={'Cache-Control': 'no-store'})
+
+
+@app.post('/admin/agy-config/logout')
+async def logout_agy(_=Depends(admin_auth)):
+    return JSONResponse(await asyncio.to_thread(AGY_CLI.logout), headers={'Cache-Control': 'no-store'})
+
+
+@app.post('/admin/agy-config/test')
+async def test_agy_config(req: AgyTestRequest, _=Depends(admin_auth)):
+    return await asyncio.to_thread(AGY_CLI.test_connection, req)
 
 
 @app.get("/v1/me")
@@ -3058,7 +3095,13 @@ async def plan_explainer_video(req: ExplainerPlanRequest, principal=Depends(auth
     )
     try:
         raw = ''
-        if GEMINI_STUDIO.is_ready():
+        if principal.get('role') == 'admin' and await asyncio.to_thread(AGY_CLI.is_ready):
+            try:
+                a_res = await asyncio.to_thread(AGY_CLI.run_prompt, prompt, timeout=90)
+                raw = a_res.get('text') or ''
+            except Exception:
+                raw = ''
+        if not raw and GEMINI_STUDIO.is_ready():
             try:
                 g_res = await asyncio.to_thread(
                     GEMINI_STUDIO.generate_text,
@@ -3211,7 +3254,13 @@ async def plan_affiliate_ugc(req: UgcPlanRequest, principal=Depends(auth)):
     )
     try:
         raw = ''
-        if GEMINI_STUDIO.is_ready():
+        if principal.get('role') == 'admin' and await asyncio.to_thread(AGY_CLI.is_ready):
+            try:
+                a_res = await asyncio.to_thread(AGY_CLI.run_prompt, prompt, timeout=90)
+                raw = a_res.get('text') or ''
+            except Exception:
+                raw = ''
+        if not raw and GEMINI_STUDIO.is_ready():
             try:
                 g_res = await asyncio.to_thread(
                     GEMINI_STUDIO.generate_text,
@@ -3233,6 +3282,8 @@ async def plan_affiliate_ugc(req: UgcPlanRequest, principal=Depends(auth)):
 @app.post('/v1/research/script')
 async def research_and_write_script(req: ResearchScriptRequest, principal=Depends(auth)):
     _owner(principal)
+    if principal.get('role') == 'admin' and await asyncio.to_thread(AGY_CLI.is_ready):
+        return await asyncio.to_thread(AGY_CLI.research_and_script, req)
     if GEMINI_STUDIO.is_ready():
         return await asyncio.to_thread(GEMINI_STUDIO.research_and_script, req)
     # Fallback to Muse Spark when Gemini API key is not configured yet.
@@ -3284,6 +3335,11 @@ class ReferenceBodyLimit:
             '/v1/research/script': 32 * 1024,
             '/admin/gemini-config': 16 * 1024,
             '/admin/gemini-config/test': 16 * 1024,
+            '/admin/agy-config': 16 * 1024,
+            '/admin/agy-config/login/start': 4096,
+            '/admin/agy-config/login/complete': 16 * 1024,
+            '/admin/agy-config/logout': 4096,
+            '/admin/agy-config/test': 16 * 1024,
         }
         limit = limits.get(scope.get('path'))
         if scope['type'] != 'http' or scope.get('method') != 'POST' or limit is None:

@@ -37,6 +37,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# 安装官方未修改版 Antigravity CLI (agy) 用于管理员单人无头脚本任务
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \
+    && ln -sf /root/.local/bin/agy /usr/local/bin/agy \
+    && /usr/local/bin/agy --version
+
 # 复制代码与必要目录
 # Include custom authorization, tenant, ledger and operations modules too.
 COPY *.py admin.html version.json ./
