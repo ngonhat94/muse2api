@@ -466,7 +466,7 @@ class AgyCliManager:
             err_msg = stderr or stdout
             if 'authentication required' in err_msg.lower() or 'not signed in' in err_msg.lower():
                 raise HTTPException(
-                    401,
+                    503,
                     'Antigravity CLI chưa đăng nhập hoặc phiên đã hết hạn. Vào Cài đặt server để đăng nhập lại.',
                 )
             raise HTTPException(

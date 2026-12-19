@@ -191,6 +191,23 @@ class GeminiStudioTests(unittest.TestCase):
             self.assertEqual(chat.status_code, 200)
             self.assertEqual(chat.json()['model'], 'gemini-2.5-pro')
 
+    def test_research_script_never_returns_401_on_upstream_muse_cookie_expiry(self):
+        # When Gemini & agy are not active, fallback MuseAuthError (HTTP 401) must be
+        # mapped to 502 so muse_app SessionClient does not force-logout the user.
+        async def _fake_chat_401(*args, **kwargs):
+            raise muse_app.HTTPException(401, '会话认证失败 (/api/session HTTP 401)')
+
+        with patch.object(muse_app.AGY_CLI, 'is_ready', return_value=False), patch.object(
+            muse_app, 'chat_completions', side_effect=_fake_chat_401
+        ):
+            res = self.client.post(
+                '/v1/research/script',
+                headers=self.headers,
+                json={'topic': 'Xoài sấy dẻo', 'duration': 15, 'language': 'vi'},
+            )
+            self.assertEqual(res.status_code, 502)
+            self.assertIn('Cookie tài khoản Muse', res.text)
+
 
 if __name__ == '__main__':
     unittest.main()
