@@ -1425,7 +1425,7 @@ class MuseEngine:
     # 检查「文字真的进了输入框 + Send 按钮真的被渲染出来」。
     # 两个条件缺一不可：Send 按钮只有 React state 里有文字才会渲染 ——
     # 它在，就说明 React 真的收到了输入（不是 DOM value 被改了而已）。
-    _SEND_BUTTON_JS = r"""(function(){
+    _SEND_INPUT_JS = r"""(function(){
         function visible(e){
             return e.getClientRects().length > 0
                 && getComputedStyle(e).visibility !== 'hidden';
@@ -1434,16 +1434,21 @@ class MuseEngine:
         if (!ta || !ta.matches('textarea') || !visible(ta)) {
             ta = Array.from(document.querySelectorAll('textarea')).find(visible);
         }
+        return ta;
+    })()"""
+    _SEND_BUTTON_JS = r"""(function(ta){
         if (!ta) return null;
-        var label = /^(?:send(?:\s+message)?|发送(?:消息)?|發送(?:訊息)?|傳送(?:訊息)?|送出)$/i;
+        var label = /^(?:send(?:\s+message)?|gửi(?: tin nhắn)?|发送(?:消息)?|發送(?:訊息)?|傳送(?:訊息)?|送出)(?:\s*\(Enter\))?$/i;
         var testId = /^(?:hatch-composer-send-button|composer-send-button|send-button)$/i;
         function isSend(b){
             // The Send button itself uses the bg-chat-user-bubble color class.
             // Exclude message containers, not buttons carrying that color token.
-            if (!visible(b) || b.closest('aside,nav,[role="navigation"],'
+            if (!b.getClientRects().length || getComputedStyle(b).visibility === 'hidden'
+                || b.closest('aside,nav,[role="navigation"],'
                 + 'div[class*="chat-user-bubble"],div[class*="group/msg"],'
                 + 'div[class*="hatch-chat-groupable-bubble"]')) return false;
             return label.test((b.getAttribute('aria-label') || '').trim())
+                || label.test((b.title || '').trim())
                 || testId.test((b.getAttribute('data-testid') || '').trim())
                 || label.test((b.innerText || '').trim());
         }
@@ -1455,29 +1460,31 @@ class MuseEngine:
             if (r.matches('form,main,[role="main"]')) break;
         }
         return null;
-    })()"""
+    })(ta)"""
     _SEND_DISABLED_JS = (
         "b.disabled || b.matches(':disabled')"
         " || b.getAttribute('aria-disabled') === 'true' || b.closest('[inert]')"
     )
     _SEND_STATE_JS = (
-        "(function(){var ta=document.querySelector('textarea');"
+        "(function(){var ta=" + _SEND_INPUT_JS + ";"
         "var b=" + _SEND_BUTTON_JS + ";"
         "return JSON.stringify({v:ta?ta.value:'',btn:b?("
         + _SEND_DISABLED_JS + "?2:1):0});})()"
     )
     _CLICK_SEND_JS = (
-        "(function(){var b=" + _SEND_BUTTON_JS + ";"
+        "(function(expected){var ta=" + _SEND_INPUT_JS + ";"
+        "var b=" + _SEND_BUTTON_JS + ";"
         "if(!b)return 'no-button';"
         "if(" + _SEND_DISABLED_JS + ")return 'disabled';"
-        "b.click();return 'clicked';})()"
+        "if(expected!==null && ta.value!==expected)return 'prompt-mismatch';"
+        "b.click();return 'clicked';})(%s)"
     )
 
-    def _send(self, prompt: str):
+    def _send(self, prompt: str, *, deadline=None, stop_event=None):
         # 1. 确保 textarea 滚动到视口中央并获得真实焦点
         try:
             self.page.js("""(function(){
-                var ta = document.querySelector('textarea');
+                var ta = """ + self._SEND_INPUT_JS + """;
                 if (ta) {
                     ta.scrollIntoView({block: 'center', inline: 'nearest'});
                     ta.focus();
@@ -1488,7 +1495,7 @@ class MuseEngine:
         time.sleep(0.1)
 
         rect = self.page.js(
-            "(function(){var t=document.querySelector('textarea');if(!t)return null;"
+            "(function(){var t=" + self._SEND_INPUT_JS + ";if(!t)return null;"
             "var r=t.getBoundingClientRect();"
             "return JSON.stringify({x:Math.round(r.left+r.width/2),"
             "y:Math.round(r.top+r.height/2)});})()")
@@ -1504,7 +1511,7 @@ class MuseEngine:
         # 触发 React 18 原型 setter 以及 input/change 事件以同步发送按钮状态
         # （对于 DeepSeek/Codex 等 100KB+ 超长上下文，直接走原型 setter 仅需 <1s，避免 Input.insertText 逐字注入卡死）
         _SETTER_JS = (
-            "(function(t){var ta=document.querySelector('textarea');"
+            "(function(t){var ta=" + self._SEND_INPUT_JS + ";"
             "if(!ta) return 0;"
             "ta.focus();"
             "var s=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;"
@@ -1520,9 +1527,21 @@ class MuseEngine:
         # An uncertain CDP click may already have submitted upstream. Never
         # retry the click or fall back to Enter for durable admissions.
         if getattr(self._ensure_local(), "no_resubmit", False):
-            if self._click_send() != "clicked":
-                raise MuseGenerationError("Delivery uncertain; automatic resubmission disabled")
-            return "clicked"
+            ready_until = time.monotonic() + 15.0
+            if deadline is not None:
+                ready_until = min(ready_until, deadline)
+            status = 'timeout'
+            expected = prompt.replace('\r\n', '\n').replace('\r', '\n')
+            while time.monotonic() < ready_until:
+                if stop_event is not None and stop_event.is_set():
+                    raise MuseGenerationError("客户端已断开连接，终止生成任务")
+                status = self._click_send(expected)
+                if status == 'clicked':
+                    return status
+                if status not in ('no-button', 'disabled', 'prompt-mismatch'):
+                    raise MuseGenerationError("Delivery uncertain; automatic resubmission disabled [send:click]")
+                time.sleep(0.2)
+            raise MuseGenerationError(f"Composer not ready; message not sent [send:{status}]")
         # 等待发送按钮就绪并点击
         clicked = "no-button"
         t_deadline = time.time() + 3.0
@@ -1568,10 +1587,10 @@ class MuseEngine:
             parts.append("%d 字提示词" % t)
         return "、".join(parts)
 
-    def _click_send(self) -> str:
+    def _click_send(self, expected=None) -> str:
         """只点当前输入框的发送按钮（不重新填字），不把点击等同于上游送达。"""
         try:
-            return str(self.page.js(self._CLICK_SEND_JS))
+            return str(self.page.js(self._CLICK_SEND_JS % json.dumps(expected)))
         except Exception:  # noqa: BLE001
             return "error"
 
@@ -1726,10 +1745,9 @@ class MuseEngine:
 
             # COOL AI 2026-11-08：发出 25 秒后模型毫无回复、输入框里还留着附件 / 文字 = 这条消息没发出去。
             # 补点一次发送；60 秒仍没发出就报错，交给外层换号重试（以前要干等到总超时 10 分钟）。
-            if elapsed > 25.0 and cur_cnt == base_agent_cnt:
+            if (elapsed > 25.0 and cur_cnt == base_agent_cnt
+                    and not getattr(self._ensure_local(), "no_resubmit", False)):
                 unsent = self._composer_unsent()
-                if unsent and getattr(self._ensure_local(), "no_resubmit", False):
-                    raise MuseGenerationError("Delivery uncertain; automatic resubmission disabled")
                 if unsent and not resent:
                     resent = True
                     log.warning("提示词发出 %.0f 秒后仍在输入框（%s），补点一次发送", elapsed, unsent)
@@ -2896,7 +2914,9 @@ class MuseEngine:
         base_agent_cnt = self._agent_count()
         if time.monotonic() >= deadline:
             raise MuseGenerationError("任务准备超时，已停止发送")
-        if self._send(prompt) not in ("clicked", "enter-sent"):
+        send_options = {"deadline": deadline, "stop_event": stop_event} if getattr(
+            self._ensure_local(), "no_resubmit", False) else {}
+        if self._send(prompt, **send_options) not in ("clicked", "enter-sent"):
             raise MuseGenerationError("提示词发送未确认，已停止生成")
         os.makedirs(self.cfg.media_dir, exist_ok=True)
         # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品

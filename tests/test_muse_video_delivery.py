@@ -47,6 +47,17 @@ with tempfile.TemporaryDirectory() as profile:
 
 print("PASS: composer readiness and undelivered video fast-fail")
 
+engine._ensure_local().no_resubmit = True
+engine.page = SimpleNamespace(js=lambda _: json.dumps({'cnt': 0, 'stop': True}))
+engine._composer_unsent = lambda: 'preview'
+engine._scroll_bottom = lambda: None
+clock[0] = 0.0
+engine.attachments = lambda: [{'src': 'synthetic', 'w': 100, 'h': 100}] if clock[0] > 45 else []
+with patch.object(engine, '_click_send') as click:
+    assert engine._wait_attachment('', 60, 'image')['src'] == 'synthetic'
+    click.assert_not_called()
+print('PASS: lingering preview does not abort or resubmit a pending image')
+
 
 class FakeClock:
     def __init__(self):

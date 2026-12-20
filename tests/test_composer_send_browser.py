@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory(prefix='muse-send-test-', dir=Path.home()) as h
                 window.wrongClicks=0; window.accepted=[];
                 document.querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{
                     if(b.id!=='actual'){window.wrongClicks++;return;}
-                    const ta=document.querySelector('textarea');
+                    const ta=document.querySelector('#composer textarea');
                     window.accepted.push(ta.value);ta.value='';
                     document.querySelectorAll('#composer [aria-label="Remove attachment"]').forEach(e=>e.remove());
                 }));
@@ -108,5 +108,20 @@ with tempfile.TemporaryDirectory(prefix='muse-send-test-', dir=Path.home()) as h
             assert engine._click_send() == expected
             assert page.js('window.wrongClicks===0 && window.accepted.length===0')
         print('PASS: missing, disabled and aria-disabled send controls never fall back to an outside button')
+
+        engine._ensure_local().no_resubmit = True
+        fixture(attachment=True, disabled=True, label='Gửi (Enter)')
+        page.js('''(() => {
+            document.body.insertAdjacentHTML('afterbegin','<textarea hidden></textarea>');
+            document.querySelector('#composer textarea').oninput = () => {
+                setTimeout(() => document.getElementById('actual').disabled=false, 550);
+            };
+        })()''')
+        assert engine._send('first frame') == 'clicked'
+        assert_accepted('first frame')
+        fixture()
+        assert engine._click_send('missing prompt') == 'prompt-mismatch'
+        assert page.js('window.wrongClicks===0 && window.accepted.length===0')
+        print('PASS: single submission waits for readiness and checks visible composer text')
     finally:
         engine.stop()
