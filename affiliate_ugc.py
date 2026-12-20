@@ -22,6 +22,8 @@ from hpt.util import hours_since
 ALLOWED_COUNTRIES = ('VN', 'TH', 'ID', 'PH', 'MY', 'SG', 'US')
 ALLOWED_ASPECTS = ('9:16', '16:9', '1:1', '3:4', '4:3', '21:9')
 ALLOWED_DURATIONS = (10, 15, 20, 30)
+VI_15S_MIN = 65
+VI_15S_MAX = 70
 
 MODEL_PRESETS: list[dict[str, str]] = [
     {
@@ -209,11 +211,14 @@ def _safe_json_extract(text: str) -> dict[str, Any]:
 def ugc_dialogue_brief(req: UgcPlanRequest) -> str:
     if req.language == 'vi' and req.duration == 15:
         return (
-            'Aim for 50-55 space-separated Vietnamese syllables including the product name. '
-            'Start directly with the product or its main benefit (0-2s). Spend 2-13s on '
-            '2-3 distinct benefits supported by the product description, using short connected clauses. '
-            'Finish with a brief CTA (13-15s). Skip greetings, filler, timestamps and stage directions. '
-            'If facts are sparse, use fewer benefits and a shorter script rather than inventing claims or offers. '
+            f'Write {VI_15S_MIN}-{VI_15S_MAX} space-separated Vietnamese syllables including the product name. '
+            'Also return a second complete script in the JSON string field detailed_dialogue, '
+            'aiming for the upper limit with a concrete use case. Count both scripts separately. '
+            'Open immediately with the product and main benefit. Use the first 14 seconds for '
+            '3-4 distinct supported product details, explaining what each means in everyday use. '
+            'Use short connected clauses and at most four syllables for the final CTA. '
+            'Skip greetings, filler, timestamps and stage directions. Never invent claims, offers or testimonials. '
+            'When details are sparse, explain what to check on the label or before choosing the product. '
         )
     target_words = max(18, min(90, int(round(req.duration * 2.5))))
     return f'~{target_words} words, natural energetic sales rhythm: hook -> key benefit -> trust/CTA. '
@@ -255,18 +260,18 @@ def build_ugc_prompts(
     delivery = ''
     if language == 'vi' and duration == 15:
         delivery = (
-            'Begin speaking on the first frame at a brisk, clear conversational pace, about 3.7 syllables per second. '
-            'Use only brief breaths between benefits, keep speaking during gestures, and finish the full line before 15 seconds. '
-            'Do not stretch words or add filler; hold the product silently if finished early. '
+            'Fast, articulate Vietnamese live-shopping delivery, about 4.8 syllables per second. '
+            'Start on frame one, link phrases with quick breaths and speak through every gesture. '
+            'Read every word exactly once, finishing within 15 seconds. No slow intro, drawn-out words or dramatic pauses. '
         )
     video_prompt = (
         f'Use @Image1 as the exact starting frame and preserve the exact same presenter, face, hair, outfit, sunlit room background, '
         f'and the exact product "{clean_name}" held in their right hand. '
         f'Single continuous {duration}-second {aspect_ratio} smartphone UGC product review video on a steady front camera, no cuts, no abrupt zoom, no on-screen text overlays. '
-        f'The presenter looks warmly and directly into the lens, blinking naturally, tilting their head gently with lively genuine facial expressions, '
+        f'{delivery}The presenter looks warmly and directly into the lens, blinking naturally, tilting their head gently with lively genuine facial expressions, '
         f'speaking clearly in natural {lang_name} with accurate lip-sync while keeping the product steady and clearly visible in their right hand '
         f'(only subtly angling it slightly to catch the daylight without distorting labels) and gesturing naturally with their left hand pointing toward the product as they talk. '
-        f'{delivery}Spoken {lang_name} dialogue by {preset["voice_en"]} with natural room acoustics and no background music: '
+        f'Spoken {lang_name} dialogue by {preset["voice_en"]} with natural room acoustics and no background music: '
         f'"{clean_dialogue}"'
     )
     return {
@@ -289,8 +294,8 @@ def fallback_ugc_plan(req: UgcPlanRequest) -> dict[str, Any]:
     else:
         if req.duration == 15:
             opening = f'Đây là {name}.'
-            closing = 'Xem chi tiết bên dưới nhé!'
-            remaining = 55 - len(opening.split()) - len(closing.split())
+            closing = 'Xem thêm nhé!'
+            remaining = VI_15S_MAX - len(opening.split()) - len(closing.split())
             lines = [opening]
             for sentence in re.split(r'(?<=[.!?])\s+|[;\n]+', req.product_description.strip()):
                 sentence = ' '.join(sentence.split()).strip(' -•')
@@ -305,7 +310,7 @@ def fallback_ugc_plan(req: UgcPlanRequest) -> dict[str, Any]:
                         continue
                 lines.append(sentence if sentence.endswith(('.', '!', '?')) else sentence + '.')
                 remaining -= len(sentence.split())
-                if len(lines) == 4:
+                if remaining == 0:
                     break
             dialogue = ' '.join([*lines, closing])
         elif short_benefit:
@@ -345,6 +350,13 @@ def fallback_ugc_plan(req: UgcPlanRequest) -> dict[str, Any]:
 def parse_ai_ugc_plan(raw_text: str, req: UgcPlanRequest) -> dict[str, Any]:
     data = _safe_json_extract(raw_text)
     dialogue = ' '.join(str(data.get('dialogue') or '').split()).strip()
+    detailed = data.get('detailed_dialogue')
+    if req.language == 'vi' and req.duration == 15 and isinstance(detailed, str):
+        def distance_to_budget(script: str) -> int:
+            count = len(script.split())
+            return max(VI_15S_MIN - count, count - VI_15S_MAX, 0)
+
+        dialogue = min(dialogue, ' '.join(detailed.split()), key=distance_to_budget)
     if len(dialogue) < 12:
         raise ValueError('Dialogue too short')
     hook = ' '.join(str(data.get('hook') or req.product_name).split()).strip()[:120]
