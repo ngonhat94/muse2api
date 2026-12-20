@@ -36,12 +36,16 @@ class AffiliateUgcTests(unittest.TestCase):
         self.assertEqual(fb['source'], 'template')
         self.assertIn('Xoài sấy dẻo Shop Mẹ Rô', fb['first_frame_prompt'])
         self.assertIn('@Image1', fb['first_frame_prompt'])
+        self.assertIn('pastel pink crew-neck cotton T-shirt', fb['first_frame_prompt'])
+        self.assertIn('right hand at shoulder height', fb['first_frame_prompt'])
+        self.assertNotIn('camisole', fb['first_frame_prompt'])
         self.assertIn('15-second', fb['video_prompt'])
         self.assertIn('@Image1', fb['video_prompt'])
 
         ai_raw = '```json\n{"hook":"Xoài sấy chuẩn vị","dialogue":"Mê ăn vặt thì thử ngay Xoài sấy dẻo Shop Mẹ Rô, 95% xoài tươi cực ngon!"}\n```'
         parsed = parse_ai_ugc_plan(ai_raw, req)
         self.assertEqual(parsed['source'], 'ai')
+        self.assertEqual(parsed['first_frame_prompt'], fb['first_frame_prompt'])
         self.assertIn('95% xoài tươi', parsed['video_prompt'])
 
     def test_tenant_isolation_products_import_and_plan_endpoints(self):

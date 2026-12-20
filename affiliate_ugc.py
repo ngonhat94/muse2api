@@ -29,9 +29,8 @@ MODEL_PRESETS: list[dict[str, str]] = [
         'label': 'Nữ UGC tại nhà sáng (Giống mẫu Facebook)',
         'summary': 'Nữ trẻ Việt Nam tóc búi cao mái thưa, ánh sáng cửa sổ tự nhiên, bối cảnh bếp/nhà sáng có cây xanh, phong cách review chân thật.',
         'subject_en': (
-            'a cheerful, pretty young Vietnamese woman in her early 20s with fair natural glowing skin, '
-            'soft peachy blush, hair styled in a casual messy high bun with soft face-framing wispy bangs, '
-            'wearing a tasteful pastel blush-pink satin camisole top with delicate white lace trim'
+            'a cheerful Vietnamese woman in her mid-20s wearing a pastel pink crew-neck cotton T-shirt, '
+            'with soft peach blush and her hair in a loose high bun with wispy bangs'
         ),
         'setting_en': (
             'a bright, airy modern home kitchen interior with a frosted window on the left letting in soft natural morning daylight, '
@@ -234,9 +233,9 @@ def build_ugc_prompts(
         f'Hyper-realistic {aspect_ratio} candid smartphone UGC review photo. '
         f'Subject: {preset["subject_en"]}. '
         f'Setting: {preset["setting_en"]}. '
-        f'Pose: Medium close-up waist-up shot facing directly into the camera with a bright friendly natural smile, mouth slightly open mid-speech. '
-        f'In her/his right hand held clearly near shoulder height facing the lens, they hold {product_ref}. '
-        f'Their left hand is raised slightly near chest level gesturing naturally toward the product. '
+        f'Pose: Waist-up shot of the presenter smiling at the camera mid-sentence. '
+        f'The presenter holds {product_ref} in their right hand at shoulder height, with the label facing the camera. '
+        f'Their left hand gestures toward the product without covering the label. '
         f'Shot on vertical smartphone front camera, natural skin texture, crisp focus on face and product, realistic daylight, no text overlays, no watermarks.'
     )
 
