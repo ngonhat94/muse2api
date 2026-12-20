@@ -84,12 +84,25 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
             upload.write_text("fixture file visible to the browser")
             engine._set_input_files([str(upload)])
             assert page.js("document.querySelector('#uploader').files.length") == 1
+            page.js("window.changes=0; document.querySelector('#uploader').onchange=()=>window.changes++")
+            engine._set_input_files([str(upload)])
+            assert page.js('window.changes') == 1, 'same-file retry must trigger change'
             # Read content through CDP to detect inaccessible host /tmp paths under Snap.
             response = page.send("Runtime.evaluate", {
                 "expression": "document.querySelector('#uploader').files[0].text()",
                 "awaitPromise": True, "returnByValue": True})
             assert response["result"]["result"]["value"] == upload.read_text(), response
             assert page.js("document.querySelector('.chat-user-bubble input').files.length") == 0
+            page.js('''document.querySelector('section').innerHTML = `
+                <textarea></textarea><button title="Remove image"></button>
+                <div role="button" aria-label="Xóa tệp đính kèm"></div>
+                <button aria-label="Remove image background" hidden></button>
+            `; document.querySelectorAll('button,[role=button]').forEach(btn=>btn.onclick=()=>btn.remove())''')
+            assert page.js(count_script) == 2
+            engine._clear_attachments()
+            assert page.js(count_script) == 0
+            assert page.js("document.querySelectorAll('.chat-user-bubble button').length") == 1
+            assert page.js("document.querySelectorAll('section button[hidden]').length") == 1
             print("PASS: old/new layouts, history exclusion, correct input and actual file bytes", flush=True)
     finally:
         if page:

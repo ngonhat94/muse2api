@@ -2515,16 +2515,7 @@ class MuseEngine:
     def _clear_attachments(self):
         """清除聊天输入框里遗留的附件缩略图（兼容中/英文 UI）。"""
         try:
-            self.page.js(
-                "(function(){"
-                "var btns=Array.from(document.querySelectorAll('button[aria-label]')).filter(function(b){"
-                "var al=b.getAttribute('aria-label')||'';"
-                "return /remove\\s*attachment|移除附件|删除附件|移除|删除/i.test(al);"
-                "});"
-                "btns.forEach(function(b){b.click();});"
-                "Array.from(document.querySelectorAll('input[type=\"file\"]')).forEach(function(inp){inp.value='';});"
-                "return btns.length;"
-                "})()")
+            self.page.js(self._CLEAR_ATTACHMENTS_JS)
             time.sleep(0.3)
         except Exception:
             pass
@@ -2547,27 +2538,34 @@ class MuseEngine:
         }
     """
 
-    _FILE_INPUT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
+    _UPLOAD_CONTROLS_JS = _COMPOSER_ROOTS_JS + r"""
+        var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
+        function attachmentButtons(){
+            var rx = /^(?:remove\s*attachment\b|remove\s+(?:image|file)(?:$|:|\s+\d+$)|移除附件|删除附件|移除图片|删除图片|(?:xóa|gỡ)\s+(?:ảnh|tệp đính kèm)(?:$|:|\s+\d+$))/i;
+            for (var root of __composerRoots()) {
+                var buttons = Array.from(root.querySelectorAll('button, [role="button"]')).filter(function(btn){
+                    var label = btn.getAttribute('aria-label') || btn.title || '';
+                    return !btn.closest(bubble) && rx.test(label.trim());
+                });
+                if (buttons.length) return buttons;
+            }
+            return [];
+        }
+    """
+
+    _FILE_INPUT_JS = "(function(){" + _UPLOAD_CONTROLS_JS + """
         var inputs = Array.from(document.querySelectorAll('input[type="file"]'));
         var roots = __composerRoots();
         for (var r of roots) {
-            var hit = inputs.find(function(x){ return r.contains(x); });
+            var hit = inputs.find(function(x){ return r.contains(x) && !x.disabled && !x.closest(bubble); });
             if (hit) return hit;
         }
         return null;
     })()"""
 
-    _ATTACHED_COUNT_JS = "(function(){" + _COMPOSER_ROOTS_JS + """
-        var rx = /remove\\s*attachment|移除附件|删除附件/i;
-        var bubble = '[class*=chat-user-bubble], [class*="group/msg"], [class*=hatch-chat-groupable-bubble]';
-        var roots = __composerRoots();
-        for (var r of roots) {
-            var n = Array.from(r.querySelectorAll('button[aria-label]')).filter(function(b){
-                return rx.test(b.getAttribute('aria-label') || '') && !b.closest(bubble);
-            }).length;
-            if (n) return n;
-        }
-        return 0;
+    _ATTACHED_COUNT_JS = "(function(){" + _UPLOAD_CONTROLS_JS + "return attachmentButtons().length;})()"
+    _CLEAR_ATTACHMENTS_JS = "(function(){" + _UPLOAD_CONTROLS_JS + """
+        attachmentButtons().forEach(function(btn){ btn.click(); });
     })()"""
 
     def _set_input_files(self, paths: list[str]):
@@ -2577,6 +2575,8 @@ class MuseEngine:
         object_id = (res.get("result", {}).get("result", {}) or {}).get("objectId")
         if not object_id:
             raise MuseGenerationError("找不到上传控件，已停止生成")
+        self.page.send("Runtime.callFunctionOn", {
+            "objectId": object_id, "functionDeclaration": "function(){this.value='';}"})
         self.page.send("DOM.setFileInputFiles",
                        {"files": paths, "objectId": object_id}, timeout=60)
 
