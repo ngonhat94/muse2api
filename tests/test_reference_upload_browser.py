@@ -164,6 +164,42 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     brush.fillStyle = '#102050'; brush.fillRect(120,5,60,15);
                     product.toDataURL().split(',')[1]''')
                 engine._normalize_image = lambda value: (png, 'image/png')
+                page.js('''document.body.innerHTML = `<form id="editor"><textarea></textarea></form>`;
+                    window.pastes = 0;
+                    document.querySelector('textarea').onpaste = () => window.pastes++;
+                    setTimeout(() => {
+                        document.body.insertAdjacentHTML('beforeend', '<input hidden type="file" form="editor" accept=".png">');
+                        document.querySelector('input').onchange = () => document.querySelector('form')
+                            .insertAdjacentHTML('beforeend', '<button title="Remove attachment"></button>');
+                    }, 15)''')
+                upload_info = engine._attach_images(['fixture'])
+                shutil.rmtree(upload_info['dir'])
+                assert page.js('window.pastes') == 0
+                page.js('''document.body.innerHTML = `<form hidden><input type="file"></form>
+                    <section><textarea></textarea><input type="file" accept="video/*"></section>`;
+                    document.querySelector('textarea').onpaste = event => {
+                        window.pastes++;
+                        const file = event.clipboardData.files[0];
+                        const section = event.target.parentNode;
+                        if (file.type === 'image/png') setTimeout(() => {
+                            const img = new Image();
+                            img.src = product.toDataURL('image/jpeg', 0.75);
+                            section.append(img);
+                        }, 20);
+                    }''')
+                upload_info = engine._attach_images(['fixture'])
+                shutil.rmtree(upload_info['dir'])
+                assert len(upload_info['hashes']) == 2 and page.js('window.pastes') == 1
+                assert page.js('Array.from(document.querySelectorAll("input"), node=>node.files.length)') == [0, 0]
+                page.js('''document.querySelector('img').remove();
+                    document.querySelector('textarea').onpaste = () => window.pastes++''')
+                try:
+                    engine._attach_images(['fixture'])
+                except module.MuseGenerationError as exc:
+                    assert '[ref:no-preview/paste]' in str(exc), exc
+                    assert page.js('window.pastes') == 2
+                else:
+                    raise AssertionError('unconfirmed paste accepted')
                 accepted = ('blob', 'data', 'busy', 'thumbnail', 'jpeg')
                 for mode in (*accepted, 'mismatch', 'multiple', 'alert', 'unreadable'):
                     page.js('''document.body.innerHTML = '<section><textarea></textarea><input type="file"></section>';

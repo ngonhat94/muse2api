@@ -217,6 +217,9 @@ class MuseAuthError(RuntimeError):
 class MuseGenerationError(RuntimeError):
     pass
 
+class _MissingUploadInput(MuseGenerationError):
+    pass
+
 
 class MuseProxyError(MuseGenerationError):
     """The account's configured proxy failed; this is not Cookie invalidation."""
@@ -2580,12 +2583,13 @@ class MuseEngine:
         var roots = __composerRoots();
         for (var root of roots) {
             var candidates = inputs.filter(function(input){
-                return root.contains(input) && input.form === root.closest('form') &&
+                return (root.contains(input) || input.form === root) && input.form === root.closest('form') &&
                     !input.matches(':disabled') && !input.closest(bubble) && !input.closest('[inert]');
             });
             var match = candidates.find(function(input){
                 return input.accept.toLowerCase().split(',').some(function(token){
                     token = token.trim();
+                    if (mime === 'image/jpeg' && ['.jpeg', '.jpg', 'image/jpg'].includes(token)) return true;
                     return token === ext || token === mime || token === mime.split('/')[0] + '/*';
                 });
             });
@@ -2704,28 +2708,37 @@ class MuseEngine:
 
     _PASTE_IMAGE_JS = "(function(encoded, mime, filename){" + _UPLOAD_CONTROLS_JS + """
         var root = __composerRoots()[0];
-        if (!root || attachmentButtons().length) return false;
+        var attempt = window.__museReferenceAttempt;
+        if (!root || !attempt || attachmentButtons().length) return false;
         var target = Array.from(root.querySelectorAll('textarea')).find(function(node){
             return node.getClientRects().length && !node.disabled && !node.readOnly &&
-                !node.closest(bubble) && !node.closest('[inert], [hidden], [aria-hidden="true"]');
+                node.closest('form') === root.closest('form') && !node.closest(bubble) &&
+                !node.closest('[inert], [hidden], [aria-hidden="true"]');
         });
         if (!target) return false;
         var bytes = Uint8Array.from(atob(encoded), function(ch){return ch.charCodeAt(0);});
         var transfer = new DataTransfer();
-        transfer.items.add(new File([bytes], filename, {type:mime}));
+        attempt.file = new File([bytes], filename, {type:mime});
+        transfer.items.add(attempt.file);
         target.focus();
         return !target.dispatchEvent(new ClipboardEvent('paste', {
             clipboardData: transfer, bubbles: true, cancelable: true
-        }));
+        })) || 'dispatched';
     })"""
+
+    def _paste_image(self, path, data, mime):
+        if len(data) > 8 * _MIB:
+            return False
+        args = json.dumps([base64.b64encode(data).decode('ascii'), mime, os.path.basename(path)])
+        return self.page.js(f'{self._PASTE_IMAGE_JS}(...{args})')
 
     def _retry_single_image(self, path, data, mime, status):
         if status not in ('selected', 'no-preview'):
             return 'wait'
-        if len(data) <= 8 * _MIB:
-            args = json.dumps([base64.b64encode(data).decode('ascii'), mime, os.path.basename(path)])
-            if self.page.js(f'{self._PASTE_IMAGE_JS}(...{args})') is True:
-                return 'paste'
+        pasted = self._paste_image(path, data, mime)
+        if pasted is True:
+            return 'paste'
+        if pasted == 'dispatched':
             time.sleep(0.3)
             if self.page.js(self._ATTACHED_COUNT_JS) or self._upload_status() not in ('selected', 'no-preview'):
                 return 'paste'
@@ -2747,11 +2760,20 @@ class MuseEngine:
         ext = os.path.splitext(paths[0])[1].lower()
         mime = next((kind for kind, suffix in REFERENCE_MIME_EXT.items() if suffix == ext),
                     mimetypes.guess_type(paths[0])[0] or 'application/octet-stream')
-        res = self.page.send("Runtime.evaluate", {
-            "expression": f"{self._FILE_INPUT_JS}({json.dumps(mime)}, {json.dumps(ext)})", "returnByValue": False})
-        object_id = (res.get("result", {}).get("result", {}) or {}).get("objectId")
-        if not object_id:
-            raise MuseGenerationError("找不到上传控件，已停止生成 [ref:no-compatible-input]")
+        expression = f"{self._FILE_INPUT_JS}({json.dumps(mime)}, {json.dumps(ext)})"
+        for poll in range(9):
+            if poll:
+                time.sleep(0.25)
+            res = self.page.send("Runtime.evaluate", {"expression": expression, "returnByValue": False})
+            result = res.get('result', {}).get('result', {}) or {}
+            object_id = result.get('objectId')
+            if result.get('subtype') == 'null':
+                continue
+            if not object_id or res['result'].get('exceptionDetails'):
+                raise MuseGenerationError('上传控件检测失败 [ref:input-evaluation]')
+            break
+        else:
+            raise _MissingUploadInput("找不到上传控件，已停止生成 [ref:no-compatible-input]")
         self.page.send("Runtime.callFunctionOn", {
             "objectId": object_id, "functionDeclaration": """function(){
                 this.value = '';
@@ -2821,14 +2843,21 @@ class MuseEngine:
                 image_check = (len(files[0][1]), next(iter(hashes)))
                 self.page.js(self._START_REFERENCE_JS)
             for expected, path in enumerate(file_paths, 1):
+                retry = None
                 try:
-                    self._set_input_files([path])
+                    try:
+                        self._set_input_files([path])
+                    except _MissingUploadInput:
+                        if not image_check or self._upload_status() != 'no-preview':
+                            raise
+                        if not self._paste_image(path, files[0][1], files[0][2]):
+                            raise
+                        retry = 'paste'
                 except MuseGenerationError:
                     raise
                 except Exception as e:
                     raise MuseGenerationError("附加参考素材失败，已停止生成") from e
-                retry_at = time.monotonic() + 8.0
-                retry = None
+                retry_at = time.monotonic() + (0.3 if retry == 'paste' else 8.0)
                 while time.monotonic() < deadline:
                     attached_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
                     if attached_count >= expected:
