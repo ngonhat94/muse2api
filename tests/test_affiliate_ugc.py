@@ -19,10 +19,28 @@ os.environ['MUSE2API_COOKIE_KEY_FILE'] = ''
 os.environ['MUSE2API_LEDGER_INITIALIZE'] = '1'
 
 import app
-from affiliate_ugc import UgcPlanRequest, fallback_ugc_plan, parse_ai_ugc_plan
+from affiliate_ugc import UgcPlanRequest, fallback_ugc_plan, parse_ai_ugc_plan, ugc_dialogue_brief
 
 
 class AffiliateUgcTests(unittest.TestCase):
+    def test_vietnamese_15s_delivery(self):
+        benefits = 'Gấp gọn; Dễ vệ sinh; Có quai xách'
+        req = UgcPlanRequest(product_name='Túi vải', product_description=benefits + '; Không đọc mục này')
+        self.assertIn('50-55', ugc_dialogue_brief(req))
+        self.assertIn('2-3 distinct benefits', ugc_dialogue_brief(req))
+        plan = fallback_ugc_plan(req)
+        self.assertIn('Gấp gọn. Dễ vệ sinh. Có quai xách.', plan['dialogue'])
+        self.assertNotIn('Không đọc', plan['dialogue'])
+        self.assertIn('3.7 syllables', plan['video_prompt'])
+        long_req = req.model_copy(update={'product_description': 'Gấp gọn, dễ vệ sinh, ' + 'dài ' * 60})
+        script = fallback_ugc_plan(long_req)['dialogue']
+        self.assertIn('Gấp gọn, dễ vệ sinh.', script)
+        self.assertLessEqual(len(script.split()), 55)
+        for update in ({'language': 'en'}, {'duration': 10}, {'duration': 20}, {'duration': 30}):
+            other = req.model_copy(update=update)
+            self.assertNotIn('50-55', ugc_dialogue_brief(other))
+            self.assertNotIn('3.7 syllables', fallback_ugc_plan(other)['video_prompt'])
+
     def test_ugc_plan_parse_and_fallback(self):
         req = UgcPlanRequest(
             product_name='Xoài sấy dẻo Shop Mẹ Rô',
@@ -45,6 +63,7 @@ class AffiliateUgcTests(unittest.TestCase):
         ai_raw = '```json\n{"hook":"Xoài sấy chuẩn vị","dialogue":"Mê ăn vặt thì thử ngay Xoài sấy dẻo Shop Mẹ Rô, 95% xoài tươi cực ngon!"}\n```'
         parsed = parse_ai_ugc_plan(ai_raw, req)
         self.assertEqual(parsed['source'], 'ai')
+        self.assertIn('3.7 syllables', parsed['video_prompt'])
         self.assertEqual(parsed['first_frame_prompt'], fb['first_frame_prompt'])
         self.assertIn('95% xoài tươi', parsed['video_prompt'])
 

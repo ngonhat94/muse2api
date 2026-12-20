@@ -206,6 +206,19 @@ def _safe_json_extract(text: str) -> dict[str, Any]:
     return json.loads(cleaned[start:end + 1])
 
 
+def ugc_dialogue_brief(req: UgcPlanRequest) -> str:
+    if req.language == 'vi' and req.duration == 15:
+        return (
+            'Aim for 50-55 space-separated Vietnamese syllables including the product name. '
+            'Start directly with the product or its main benefit (0-2s). Spend 2-13s on '
+            '2-3 distinct benefits supported by the product description, using short connected clauses. '
+            'Finish with a brief CTA (13-15s). Skip greetings, filler, timestamps and stage directions. '
+            'If facts are sparse, use fewer benefits and a shorter script rather than inventing claims or offers. '
+        )
+    target_words = max(18, min(90, int(round(req.duration * 2.5))))
+    return f'~{target_words} words, natural energetic sales rhythm: hook -> key benefit -> trust/CTA. '
+
+
 def build_ugc_prompts(
     *,
     product_name: str,
@@ -239,6 +252,13 @@ def build_ugc_prompts(
         f'Shot on vertical smartphone front camera, natural skin texture, crisp focus on face and product, realistic daylight, no text overlays, no watermarks.'
     )
 
+    delivery = ''
+    if language == 'vi' and duration == 15:
+        delivery = (
+            'Begin speaking on the first frame at a brisk, clear conversational pace, about 3.7 syllables per second. '
+            'Use only brief breaths between benefits, keep speaking during gestures, and finish the full line before 15 seconds. '
+            'Do not stretch words or add filler; hold the product silently if finished early. '
+        )
     video_prompt = (
         f'Use @Image1 as the exact starting frame and preserve the exact same presenter, face, hair, outfit, sunlit room background, '
         f'and the exact product "{clean_name}" held in their right hand. '
@@ -246,7 +266,7 @@ def build_ugc_prompts(
         f'The presenter looks warmly and directly into the lens, blinking naturally, tilting their head gently with lively genuine facial expressions, '
         f'speaking clearly in natural {lang_name} with accurate lip-sync while keeping the product steady and clearly visible in their right hand '
         f'(only subtly angling it slightly to catch the daylight without distorting labels) and gesturing naturally with their left hand pointing toward the product as they talk. '
-        f'Spoken {lang_name} dialogue by {preset["voice_en"]} with natural room acoustics and no background music: '
+        f'{delivery}Spoken {lang_name} dialogue by {preset["voice_en"]} with natural room acoustics and no background music: '
         f'"{clean_dialogue}"'
     )
     return {
@@ -267,7 +287,28 @@ def fallback_ugc_plan(req: UgcPlanRequest) -> dict[str, Any]:
         )
         hook = f'Why everyone is trying {name}'
     else:
-        if short_benefit:
+        if req.duration == 15:
+            opening = f'Đây là {name}.'
+            closing = 'Xem chi tiết bên dưới nhé!'
+            remaining = 55 - len(opening.split()) - len(closing.split())
+            lines = [opening]
+            for sentence in re.split(r'(?<=[.!?])\s+|[;\n]+', req.product_description.strip()):
+                sentence = ' '.join(sentence.split()).strip(' -•')
+                if not sentence:
+                    continue
+                if len(sentence.split()) > remaining:
+                    clauses = re.split(r',\s+', sentence)
+                    while len(clauses) > 1 and len(', '.join(clauses).split()) > remaining:
+                        clauses.pop()
+                    sentence = ', '.join(clauses)
+                    if len(sentence.split()) > remaining:
+                        continue
+                lines.append(sentence if sentence.endswith(('.', '!', '?')) else sentence + '.')
+                remaining -= len(sentence.split())
+                if len(lines) == 4:
+                    break
+            dialogue = ' '.join([*lines, closing])
+        elif short_benefit:
             dialogue = (
                 f'Ai đang tìm {name} chuẩn xịn thì xem ngay em này nha! '
                 f'{short_benefit}. Dùng cực kỳ ưng luôn, chốt đơn ngay bên dưới để nhận ưu đãi nhé!'
