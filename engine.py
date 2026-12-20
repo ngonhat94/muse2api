@@ -2621,6 +2621,32 @@ class MuseEngine:
     })()"""
 
     _VERIFY_PREVIEW_JS = "(async function(size, digest){" + _PREVIEWS_JS + """
+        async function sha256(blob){
+            var hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+            return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2,'0')).join('');
+        }
+        function sample(image){
+            var canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 32;
+            var context = canvas.getContext('2d');
+            context.imageSmoothingQuality = 'high';
+            context.drawImage(image, 0, 0, 32, 32);
+            return context.getImageData(0, 0, 32, 32).data;
+        }
+        function matchesThumbnail(original, preview){
+            var width = preview.naturalWidth, height = preview.naturalHeight;
+            if (Math.min(width, height) < 32 || width > original.width || height > original.height ||
+                Math.abs(width * original.height / (height * original.width) - 1) > 0.03) return false;
+            var expected = sample(original), actual = sample(preview);
+            var error = 0, outliers = 0, contrast = 0;
+            for (var index = 0; index < expected.length; index++) {
+                var delta = Math.abs(expected[index] - actual[index]);
+                error += delta;
+                if (delta > 32) outliers++;
+                if (index >= 4) contrast += Math.abs(expected[index] - expected[index % 4]);
+            }
+            return contrast > expected.length * 5 && error < expected.length * 6 && outliers < expected.length * 0.05;
+        }
         var attempt = window.__museReferenceAttempt;
         if (!attempt) return false;
         var fresh = previews(__composerRoots().pop()).filter(img => visible(img) && !attempt.before.has(img.src));
@@ -2628,17 +2654,24 @@ class MuseEngine:
         var source = fresh[0].src;
         attempt.source = source;
         attempt.status = 'unreadable';
+        attempt.previewHash = null;
         try {
             var response = await fetch(source, {signal:AbortSignal.timeout(2000)});
             if (!response.ok) return false;
             var blob = await response.blob();
-            if (blob.size !== size) {
+            if (blob.size > 40 * 1024 * 1024) return false;
+            var hex = await sha256(blob);
+            if (hex !== digest) {
                 attempt.status = 'mismatch';
-                return false;
+                var file = attempt.file;
+                if (!file || file.size !== size || await sha256(file) !== digest) return false;
+                var original = await createImageBitmap(file);
+                try {
+                    if (fresh[0].currentSrc !== source || !matchesThumbnail(original, fresh[0])) return false;
+                } finally { original.close(); }
             }
-            var hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
-            var hex = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2,'0')).join('');
-            attempt.status = hex === digest ? 'verified' : 'mismatch';
+            attempt.previewHash = hex;
+            attempt.status = 'verified';
         } catch (_) { return false; }
         return true;
     })"""
@@ -2702,7 +2735,13 @@ class MuseEngine:
         if not object_id:
             raise MuseGenerationError("找不到上传控件，已停止生成 [ref:no-compatible-input]")
         self.page.send("Runtime.callFunctionOn", {
-            "objectId": object_id, "functionDeclaration": "function(){this.value='';}"})
+            "objectId": object_id, "functionDeclaration": """function(){
+                this.value = '';
+                var attempt = window.__museReferenceAttempt;
+                if (attempt) this.addEventListener('input', () => {
+                    attempt.file = this.files[0];
+                }, {once:true, capture:true});
+            }"""})
         self.page.send("DOM.setFileInputFiles",
                        {"files": paths, "objectId": object_id}, timeout=60)
 
@@ -2753,13 +2792,13 @@ class MuseEngine:
             shutil.rmtree(upload_dir, ignore_errors=True)
             raise MuseGenerationError("附加参考素材失败，已停止生成") from e
 
+        image_check = None
         try:
             # A remove button proves attachment presence, not upstream processing success.
             # Wait for each file to mount before feeding the next one so rapid consecutive
             # DOM.setFileInputFiles calls do not overwrite React's in-flight upload state.
             deadline = time.monotonic() + max(30.0, 15.0 * len(file_paths))
             attached_count = 0
-            image_check = None
             if len(files) == 1 and files[0][2].startswith('image/'):
                 image_check = (len(files[0][1]), next(iter(hashes)))
                 self.page.js(self._START_REFERENCE_JS)
@@ -2784,6 +2823,9 @@ class MuseEngine:
                             if image_check:
                                 status = self._upload_status(image_check)
                                 if status == 'verified':
+                                    preview_hash = self.page.js('window.__museReferenceAttempt?.previewHash')
+                                    if isinstance(preview_hash, str) and len(preview_hash) == 64:
+                                        hashes.add(preview_hash)
                                     attached_count = 1
                                     break
                                 if retry in (None, 'wait'):
@@ -2812,6 +2854,12 @@ class MuseEngine:
         except Exception:
             shutil.rmtree(upload_dir, ignore_errors=True)
             raise
+        finally:
+            if image_check:
+                try:
+                    self.page.js('if (window.__museReferenceAttempt) delete window.__museReferenceAttempt.file')
+                except Exception:
+                    pass
 
     def _attach_image(self, image_data: str):
         """Backward-compatible single-reference wrapper."""

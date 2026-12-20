@@ -157,20 +157,33 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     assert '[ref:unstable/paste]' in str(exc), exc
                 else:
                     raise AssertionError('duplicate attachments accepted')
-                png = page.js("document.createElement('canvas').toDataURL().split(',')[1]")
+                png = page.js('''window.product = document.createElement('canvas');
+                    const brush = product.getContext('2d');
+                    brush.fillStyle = 'white'; brush.fillRect(0,0,300,150);
+                    brush.fillStyle = '#109088'; brush.fillRect(90,20,120,110);
+                    brush.fillStyle = '#102050'; brush.fillRect(120,5,60,15);
+                    product.toDataURL().split(',')[1]''')
                 engine._normalize_image = lambda value: (png, 'image/png')
-                for mode in ('blob', 'data', 'busy', 'mismatch', 'multiple', 'alert', 'unreadable'):
+                accepted = ('blob', 'data', 'busy', 'thumbnail', 'jpeg')
+                for mode in (*accepted, 'mismatch', 'multiple', 'alert', 'unreadable'):
                     page.js('''document.body.innerHTML = '<section><textarea></textarea><input type="file"></section>';
                         document.querySelector('input').onchange = event => {
                             const section = event.target.parentNode;
                             const mode = %s;
                             const img = new Image();
                             img.src = URL.createObjectURL(event.target.files[0]);
-                            if (mode === 'data') img.src = document.createElement('canvas').toDataURL();
-                            if (mode === 'mismatch') {
+                            if (mode === 'data') img.src = product.toDataURL();
+                            if (mode === 'jpeg') img.src = product.toDataURL('image/jpeg', 0.75);
+                            if (mode === 'thumbnail' || mode === 'mismatch') {
                                 const canvas = document.createElement('canvas');
-                                canvas.width = 3;
-                                img.src = canvas.toDataURL();
+                                canvas.width = 120; canvas.height = 60;
+                                const context = canvas.getContext('2d');
+                                context.drawImage(product, 0, 0, 120, 60);
+                                if (mode === 'mismatch') {
+                                    context.fillStyle = 'orange'; context.fillRect(36,8,48,44);
+                                }
+                                img.src = canvas.toDataURL('image/jpeg', 0.8);
+                                event.target.value = '';
                             }
                             if (mode === 'unreadable') img.src = 'data:image/png;base64,eA==';
                             if (mode === 'multiple') section.append(img.cloneNode());
@@ -184,10 +197,11 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     try:
                         upload_info = engine._attach_images(['fixture'])
                     except module.MuseGenerationError as exc:
-                        assert mode not in ('blob', 'data', 'busy') and f'[ref:{mode}/wait]' in str(exc), (mode, exc)
+                        assert mode not in accepted and f'[ref:{mode}/wait]' in str(exc), (mode, exc)
                     else:
                         shutil.rmtree(upload_info['dir'])
-                        assert mode in ('blob', 'data', 'busy') and engine._composer_unsent(), mode
+                        assert mode in accepted and engine._composer_unsent(), mode
+                        assert len(upload_info['hashes']) == (2 if mode in ('thumbnail', 'jpeg') else 1)
                 assert not list(Path(home).glob('muse2api-refs-*'))
             print("PASS: old/new layouts, history exclusion, correct input and actual file bytes", flush=True)
     finally:
