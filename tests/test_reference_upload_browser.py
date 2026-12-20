@@ -200,7 +200,7 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     assert page.js('window.pastes') == 2
                 else:
                     raise AssertionError('unconfirmed paste accepted')
-                for transition in ('replace', 'lost', 'wrong'):
+                for transition in ('replace', 'lost', 'wrong', 'viewer', 'dialog', 'unrelated', 'hidden', 'late'):
                     page.js('''document.body.innerHTML = `<section><textarea></textarea><input type="file"></section>`;
                         window.uploads = 0;
                         document.querySelector('textarea').onpaste = () => window.uploads++;
@@ -213,6 +213,31 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     phase = [0]
                     def rerender(seconds):
                         if phase[0] == 0 and page.js('window.uploads && window.__museReferenceAttempt?.status') == 'verified':
+                            if transition in ('viewer', 'dialog', 'unrelated'):
+                                page.js('''{
+                                    const section = document.querySelector('section');
+                                    section.inert = true;
+                                    const dialog = document.createElement('dialog');
+                                    if (%s !== 'dialog') dialog.setAttribute('data-hatch-media-lightbox','');
+                                    dialog.innerHTML = '<button type="button" aria-label="Close">Close</button>';
+                                    const image = section.querySelector('img').cloneNode();
+                                    if (%s === 'unrelated') image.src = product.toDataURL();
+                                    dialog.append(image);
+                                    document.body.append(dialog);
+                                    window.closes = 0;
+                                    dialog.querySelector('button').onclick = () => {
+                                        window.closes++;
+                                        dialog.remove();
+                                        section.inert = false;
+                                    };
+                                    dialog.showModal();
+                                }''' % (json.dumps(transition), json.dumps(transition)))
+                                phase[0] = 2
+                                return advance(seconds)
+                            if transition in ('hidden', 'late'):
+                                page.js("document.querySelector('textarea').hidden = true")
+                                phase[0] = 2
+                                return advance(seconds)
                             page.js("document.querySelector('img').remove()")
                             phase[0] = 1
                         elif phase[0] == 1 and transition != 'lost':
@@ -221,16 +246,25 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                                 document.querySelector('section').append(replacement); }''' % (
                                     'product' if transition == 'replace' else "document.createElement('canvas')"))
                             phase[0] = 2
+                        elif transition == 'late' and clock[0] > started + 30:
+                            page.js("document.querySelector('textarea').hidden = false")
                         advance(seconds)
+                    started = clock[0]
                     with patch.object(module.time, 'sleep', rerender):
                         try:
                             upload_info = engine._attach_images(['fixture'])
                         except module.MuseGenerationError as exc:
-                            assert transition != 'replace' and '[ref:unstable/' in str(exc), (transition, exc)
+                            assert transition in ('wrong', 'lost', 'dialog', 'unrelated', 'hidden') and '[ref:unstable/' in str(exc), (transition, exc)
+                            if transition in ('dialog', 'unrelated'):
+                                assert '[state:no-composer/blocked-dialog]' in str(exc) and page.js('window.closes') == 0, exc
+                            if transition == 'hidden':
+                                assert '[state:no-composer/hidden-textarea]' in str(exc), exc
                         else:
                             shutil.rmtree(upload_info['dir'])
-                            assert transition == 'replace' and len(upload_info['hashes']) == 2, (
+                            assert (transition, len(upload_info['hashes'])) in [('replace', 2), ('viewer', 1), ('late', 1)], (
                                 transition, phase, len(upload_info['hashes']), engine._upload_status())
+                            if transition == 'viewer':
+                                assert page.js('window.closes') == 1
                     assert page.js('window.uploads') == 1
                 accepted = ('blob', 'data', 'busy', 'thumbnail', 'jpeg')
                 for mode in (*accepted, 'mismatch', 'multiple', 'alert', 'unreadable'):

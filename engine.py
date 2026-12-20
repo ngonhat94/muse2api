@@ -2548,12 +2548,12 @@ class MuseEngine:
         function __composerRoots(){
             var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
             var legacy = ov ? (ov.closest('form') || ov.parentElement.parentElement.parentElement) : null;
-            if (legacy) return [legacy];
+            if (legacy && !legacy.closest('[inert], [hidden], [aria-hidden="true"]')) return [legacy];
             var ta = Array.from(document.querySelectorAll('textarea')).find(function(node){
                 return node.getClientRects().length && !node.closest('[inert], [hidden], [aria-hidden="true"]');
             });
             if (!ta) return [];
-            var form = ta.closest('form');
+            var form = ta.form || ta.closest('form');
             if (form) return [form];
             var out = [], el = ta.parentElement;
             for (var i = 0; i < 4 && el && el !== document.body; i++) { out.push(el); el = el.parentElement; }
@@ -2615,8 +2615,34 @@ class MuseEngine:
 
     _START_REFERENCE_JS = "(function(){" + _PREVIEWS_JS + """
         var root = __composerRoots().pop();
-        window.__museReferenceAttempt = {before:new Set(previews(root).map(img => img.src))};
+        window.__museReferenceAttempt = {root, before:new Set(previews(root).map(img => img.src))};
         return true;
+    })()"""
+
+    _RECOVER_COMPOSER_JS = "(function(){" + _PREVIEWS_JS + """
+        var attempt = window.__museReferenceAttempt;
+        if (!attempt) return 'page-replaced';
+        var dialogs = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"], [role="alertdialog"]')).filter(visible);
+        if (!dialogs.length) {
+            var fields = Array.from(document.querySelectorAll('textarea'));
+            if (!fields.length) return 'missing-textarea';
+            return fields.some(visible) ? 'unscoped-textarea' : 'hidden-textarea';
+        }
+        var dialog = dialogs[0];
+        var marker = '[data-hatch-media-lightbox]';
+        if (dialogs.length !== 1 || attempt.closedViewer || !attempt.root?.isConnected ||
+            !attempt.root.closest('[inert], [aria-hidden="true"]') ||
+            !(dialog.matches(marker) || dialog.querySelector(marker)) ||
+            dialog.matches('[role="alertdialog"]') || dialog.querySelector('form,input,textarea,[contenteditable]') ||
+            Array.from(document.querySelectorAll('[role="alert"]')).some(visible)) return 'blocked-dialog';
+        var images = Array.from(dialog.querySelectorAll('img')).filter(visible);
+        var fresh = previews(attempt.root).filter(img => !dialog.contains(img) && !attempt.before.has(img.src));
+        var close = Array.from(dialog.querySelectorAll('button[type="button"][aria-label="Close" i]:enabled')).filter(visible);
+        if (images.length !== 1 || fresh.length !== 1 || images[0].src !== fresh[0].src || close.length !== 1)
+            return 'blocked-dialog';
+        attempt.closedViewer = true;
+        close[0].click();
+        return 'closing-viewer';
     })()"""
 
     _UPLOAD_STATUS_JS = "(function(){" + _PREVIEWS_JS + """
@@ -2703,6 +2729,11 @@ class MuseEngine:
         if status == 'preview' and image_check:
             self.page.js(f'{self._VERIFY_PREVIEW_JS}(...{json.dumps(image_check)})', await_promise=True)
             status = self.page.js(self._UPLOAD_STATUS_JS)
+        if status == 'no-composer' and image_check:
+            reason = self.page.js(self._RECOVER_COMPOSER_JS)
+            if reason in ('page-replaced', 'missing-textarea', 'hidden-textarea', 'unscoped-textarea',
+                          'blocked-dialog', 'closing-viewer'):
+                return 'no-composer/' + reason
         return status if status in ('no-composer', 'alert', 'busy', 'preview', 'selected', 'no-preview',
                                     'multiple', 'verified', 'mismatch', 'unreadable') else 'unknown'
 
@@ -2786,6 +2817,7 @@ class MuseEngine:
                        {"files": paths, "objectId": object_id}, timeout=60)
 
     def _confirm_single_image(self, image_check, hashes, deadline, retry):
+        deadline += 3.0
         previous = None
         while True:
             status = self._upload_status(image_check)
@@ -2882,6 +2914,7 @@ class MuseEngine:
                 except Exception as e:
                     raise MuseGenerationError("附加参考素材失败，已停止生成") from e
                 retry_at = time.monotonic() + (0.3 if retry == 'paste' else 8.0)
+                status = None
                 while time.monotonic() < deadline:
                     attached_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
                     if attached_count >= expected:
@@ -2906,8 +2939,9 @@ class MuseEngine:
                             raise MuseGenerationError("附加参考素材失败，已停止生成") from e
                     time.sleep(0.3)
                 else:
+                    detail = f' [state:{status}]' if status and status.startswith('no-composer/') else ''
                     raise MuseGenerationError(
-                        f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成 [ref:{self._upload_status()}/{retry or 'none'}]")
+                        f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成 [ref:{self._upload_status()}/{retry or 'none'}]{detail}")
                 if expected < len(file_paths):
                     time.sleep(0.25)
             if image_check:
@@ -2926,7 +2960,7 @@ class MuseEngine:
         finally:
             if image_check:
                 try:
-                    self.page.js('if (window.__museReferenceAttempt) delete window.__museReferenceAttempt.file')
+                    self.page.js('if (window.__museReferenceAttempt) { delete window.__museReferenceAttempt.file; delete window.__museReferenceAttempt.root; }')
                 except Exception:
                     pass
 
