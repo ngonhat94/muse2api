@@ -282,7 +282,9 @@ def build_ugc_prompts(
 
 def fallback_ugc_plan(req: UgcPlanRequest) -> dict[str, Any]:
     name = ' '.join(req.product_name.split()).strip()
-    desc = ' '.join(req.product_description.split()).strip()
+    details = '\n'.join(line for line in req.product_description.splitlines() if not re.match(
+        r'\s*(?:Shop|Giá tham khảo|Đã bán|Số mẫu chạy ads TikTok)\s*:', line, re.I))
+    desc = ' '.join(details.split()).strip()
     short_benefit = desc[:110].rstrip('.,;:') if desc else ''
     if req.language == 'en':
         dialogue = (
@@ -297,8 +299,9 @@ def fallback_ugc_plan(req: UgcPlanRequest) -> dict[str, Any]:
             closing = 'Xem thêm nhé!'
             remaining = VI_15S_MAX - len(opening.split()) - len(closing.split())
             lines = [opening]
-            for sentence in re.split(r'(?<=[.!?])\s+|[;\n]+', req.product_description.strip()):
+            for sentence in re.split(r'(?<=[.!?])\s+|[;\n]+', details.strip()):
                 sentence = ' '.join(sentence.split()).strip(' -•')
+                sentence = re.sub(r'^(?:công dụng|lợi ích|ưu điểm|tác dụng)\s*:\s*', '', sentence, flags=re.I)
                 if not sentence:
                     continue
                 if len(sentence.split()) > remaining:
@@ -411,12 +414,11 @@ class AffiliateService:
         except Exception:
             return {}
 
-    def _save_note(self, owner: str, product_id: str, description: str) -> None:
-        if not description.strip():
-            return
-        notes = self._load_notes(owner)
-        notes[product_id] = description.strip()[:2500]
-        self._notes_path(owner).write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding='utf-8')
+    def _save_notes(self, owner: str, notes: dict[str, str]) -> None:
+        path = self._notes_path(owner)
+        temp = path.with_suffix('.tmp')
+        temp.write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding='utf-8')
+        temp.replace(path)
 
     def _serialize_row(self, row: dict[str, Any], notes: dict[str, str]) -> dict[str, Any]:
         pid = row.get('product_id') or ''
@@ -502,9 +504,10 @@ class AffiliateService:
                 stored = store.add_rows(run_id, [row])
                 store.finish_run(run_id, len(stored))
                 saved = stored[0]
-                if req.description.strip():
-                    self._save_note(owner, saved['product_id'], req.description)
                 notes = self._load_notes(owner)
+                if req.description.strip():
+                    notes[saved['product_id']] = req.description.strip()
+                    self._save_notes(owner, notes)
                 return self._serialize_row(saved, notes)
             finally:
                 store.close()
@@ -562,6 +565,10 @@ class AffiliateService:
                 store.finish_run(run_id, len(stored))
                 link_cross_platform(store.latest())
                 notes = self._load_notes(owner)
+                descriptions = {row['product_id']: row['description'] for row in stored if row.get('description')}
+                if descriptions:
+                    notes.update(descriptions)
+                    self._save_notes(owner, notes)
                 stored.sort(key=lambda r: -(r.get('score') or 0))
                 return {
                     'imported': len(stored),
@@ -618,7 +625,7 @@ class AffiliateService:
                 notes = self._load_notes(owner)
                 if product_id in notes:
                     notes.pop(product_id, None)
-                    self._notes_path(owner).write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding='utf-8')
+                    self._save_notes(owner, notes)
                 return {'deleted': True, 'product_id': product_id}
             finally:
                 store.close()

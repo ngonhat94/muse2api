@@ -10,7 +10,7 @@ Why a browser is unavoidable
     most accounts, one manual login (kept in --profile afterwards).
 
 What we extract per item
-    id, title, shop, price, rating, reviews, sold (lifetime), monthly sold,
+    id, title, description, shop, price, rating, reviews, sold (lifetime), monthly sold,
     rank inside the list we captured, image, url, category.
 
 Offline path
@@ -90,6 +90,31 @@ def _find_items(payload):
     return found
 
 
+def _product_description(node):
+    best = ''
+    for key in ('description', 'item_description', 'desc', 'extended_description', 'rich_text_description'):
+        value = node.get(key)
+        if isinstance(value, dict):
+            value = value.get('field_list', value.get('text'))
+        if isinstance(value, list):
+            value = '\n'.join(field['text'] for field in value
+                              if isinstance(field, dict) and isinstance(field.get('text'), str))
+        if not isinstance(value, str):
+            continue
+        value = re.sub(r'https?://\S+|www\.\S+', '', value, flags=re.I)
+        lines = [' '.join(line.split()) for line in value.splitlines()]
+        text = '\n'.join(line for line in lines if line and not re.search(
+            r'\b(?:hotline|zalo|email|freeship|miễn phí vận chuyển)\b|\S@\S', line, re.I))
+        if len(text) > len(best):
+            best = text
+    if len(best) > 1800:
+        benefits = re.search(r'\b(?:công dụng|lợi ích|tác dụng|ưu điểm|đặc điểm nổi bật)\b', best, re.I)
+        if benefits and benefits.start() > 900:
+            best = best[benefits.start():]
+        if len(best) > 1800:
+            best = re.sub(r'\s+\S*$', '', best[:1800])
+    return best.strip()
+
 def _map_item(item_id, shop_id, node, rank=None, keyword=None, category=None):
     rating_block = node.get("item_rating") or {}
     rating = to_float(first_key(node, "rating_star") or rating_block.get("rating_star"))
@@ -117,6 +142,7 @@ def _map_item(item_id, shop_id, node, rank=None, keyword=None, category=None):
         "platform": "shopee",
         "ext_id": f"{shop_id}-{item_id}" if shop_id else str(item_id),
         "title": title,
+        "description": _product_description(node),
         "shop": first_key(node, "shop_name", "shop_location") or "",
         "price": price,
         "currency": "VND",
@@ -191,7 +217,8 @@ def parse_json_file(path):
 
 def parse_html_file(path):
     """Dig Shopee JSON out of a saved page (Ctrl+S / view-source)."""
-    html = open(path, "r", encoding="utf-8", errors="replace").read()
+    with open(path, "r", encoding="utf-8", errors="replace") as source:
+        html = source.read()
     candidates = []
     for marker in ("window.__INITIAL_STATE__", "__NEXT_DATA__", "mfe-initial-data",
                    "window.__SHP_STATE__"):

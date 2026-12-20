@@ -167,6 +167,49 @@ class AffiliateUgcTests(unittest.TestCase):
         self.assertEqual(client.delete(f'/v1/affiliate/products/{pid}', headers=h1).status_code, 200)
         self.assertEqual(client.get('/v1/affiliate/products', headers=h1).json()['count'], 1)
 
+    def test_shopee_details_to_dialogue(self):
+        client = TestClient(app.app)
+        admin = {'Authorization': 'Bearer ' + app.CFG.api_key}
+        user = client.post('/admin/users', headers=admin, json={'label': 'Details'}).json()
+        headers = {'Authorization': 'Bearer ' + user['api_key']}
+        item = {'itemid': 42, 'shopid': 17, 'name': 'Túi vải', 'price': 9000000000}
+        search = {'items': [{'item_basic': item}]}
+        detail = {'data': {'item': {**item, 'description': 'Túi', 'extended_description': {
+            'field_list': [{'text': 'Công dụng: Đựng đồ khi đi chợ'}, {'image_info': {'url': 'ignored'}},
+                           {'text': 'Gấp gọn\nHotline: 000\nhttps://example.org'}],
+        }}}}
+
+        def capture(payload, auth=headers, fmt='json'):
+            content = json.dumps(payload)
+            if fmt == 'html':
+                content = f'<script>window.__INITIAL_STATE__ = {content}</script>'
+            result = client.post('/v1/affiliate/products/import-shopee', headers=auth,
+                                 json={'format': fmt, 'content': content})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()['imported'], 1)
+            return result.json()['items'][0]['description']
+
+        expected = 'Công dụng: Đựng đồ khi đi chợ\nGấp gọn'
+        self.assertEqual(capture({'captures': [{'body': search}, {'body': detail}]}), expected)
+        self.assertEqual(capture(search), expected)
+        self.assertEqual(capture(search, auth=admin), '')
+        product = client.get('/v1/affiliate/products', headers=headers).json()['items'][0]
+        self.assertEqual(product['description'], expected)
+        with patch.object(app.GEMINI_STUDIO, 'is_ready', return_value=False), \
+                patch.object(app, 'chat_completions', side_effect=RuntimeError('offline')) as chat:
+            plan = client.post('/v1/affiliate/ugc/plan', headers=headers, json={
+                'product_name': product['title'],
+                'product_description': product['description'] + '\nShop: ABC\nĐã bán: 500',
+            })
+        self.assertIn('Đựng đồ khi đi chợ', chat.call_args.args[0].prompt)
+        self.assertIn('Đựng đồ khi đi chợ. Gấp gọn.', plan.json()['dialogue'])
+        self.assertNotIn('ABC', plan.json()['dialogue'])
+        self.assertNotIn('500', plan.json()['dialogue'])
+        long_text = 'Giới thiệu ' * 200 + 'Công dụng: Đựng sách. ' + 'Chi tiết ' * 300
+        updated = capture({**item, 'description': long_text}, fmt='html')
+        self.assertTrue(updated.startswith('Công dụng: Đựng sách.'))
+        self.assertLessEqual(len(updated), 1800)
+
     def test_shopee_extension_zip_and_multi_capture_bundle(self):
         import io
         import zipfile
