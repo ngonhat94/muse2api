@@ -61,6 +61,12 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
         assert page, "fixture Chromium did not start"
         page.send("Page.enable")
         page.send("Runtime.enable")
+        page.send('Page.navigate', {'url': f'http://127.0.0.1:{port}/json/version'})
+        for _ in range(100):
+            if page.js('!!(window.isSecureContext && document.body && document.readyState === "complete")') is True:
+                break
+            time.sleep(.02)
+        assert page.js('!!crypto.subtle') is True
         def fixture(legacy=False, history_only=False):
             history = '<div class="chat-user-bubble"><button aria-label="Remove attachment"></button><input type="file"><img src="old.png"></div>'
             buttons = "" if history_only else '<button aria-label="Remove attachment"></button>' * 2
@@ -135,14 +141,11 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                 assert page.js('Array.from(document.querySelectorAll("input"), node=>node.files.length)') == [0, 0, 1]
                 page.js('''document.querySelector('section button').remove();
                     document.querySelector('section').insertAdjacentHTML('beforeend', '<img src="data:image/png;base64,eA==">')''')
-                try:
-                    engine._attach_images(['fixture'])
-                except module.MuseGenerationError as exc:
-                    assert '[ref:preview/wait]' in str(exc), exc
-                else:
-                    raise AssertionError('unconfirmed preview accepted')
-                assert page.js('window.received') == 2
-                page.js('''document.querySelector('section img').remove();
+                upload_info = engine._attach_images(['fixture'])
+                shutil.rmtree(upload_info['dir'])
+                assert page.js('window.received') == 2 and page.js(count_script) == 1
+                page.js('''document.querySelector('section button').remove();
+                    document.querySelector('section img').remove();
                     document.querySelector('section textarea').onpaste = event => {
                         event.preventDefault();
                         event.target.parentNode.insertAdjacentHTML('beforeend',
@@ -154,6 +157,37 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     assert '[ref:unstable/paste]' in str(exc), exc
                 else:
                     raise AssertionError('duplicate attachments accepted')
+                png = page.js("document.createElement('canvas').toDataURL().split(',')[1]")
+                engine._normalize_image = lambda value: (png, 'image/png')
+                for mode in ('blob', 'data', 'busy', 'mismatch', 'multiple', 'alert', 'unreadable'):
+                    page.js('''document.body.innerHTML = '<section><textarea></textarea><input type="file"></section>';
+                        document.querySelector('input').onchange = event => {
+                            const section = event.target.parentNode;
+                            const mode = %s;
+                            const img = new Image();
+                            img.src = URL.createObjectURL(event.target.files[0]);
+                            if (mode === 'data') img.src = document.createElement('canvas').toDataURL();
+                            if (mode === 'mismatch') {
+                                const canvas = document.createElement('canvas');
+                                canvas.width = 3;
+                                img.src = canvas.toDataURL();
+                            }
+                            if (mode === 'unreadable') img.src = 'data:image/png;base64,eA==';
+                            if (mode === 'multiple') section.append(img.cloneNode());
+                            if (mode === 'busy') {
+                                section.insertAdjacentHTML('beforeend', '<progress></progress><button title="Remove attachment"></button>');
+                                setTimeout(() => section.querySelector('progress').remove(), 60);
+                            }
+                            if (mode === 'alert') section.insertAdjacentHTML('beforeend', '<div role="alert">failed</div>');
+                            section.append(img);
+                        }''' % json.dumps(mode))
+                    try:
+                        upload_info = engine._attach_images(['fixture'])
+                    except module.MuseGenerationError as exc:
+                        assert mode not in ('blob', 'data', 'busy') and f'[ref:{mode}/wait]' in str(exc), (mode, exc)
+                    else:
+                        shutil.rmtree(upload_info['dir'])
+                        assert mode in ('blob', 'data', 'busy') and engine._composer_unsent(), mode
                 assert not list(Path(home).glob('muse2api-refs-*'))
             print("PASS: old/new layouts, history exclusion, correct input and actual file bytes", flush=True)
     finally:

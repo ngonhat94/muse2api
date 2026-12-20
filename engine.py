@@ -1080,7 +1080,7 @@ class MuseEngine:
                     || document.querySelector('button[aria-label*="停止"]'));
                 var bodyTxt = document.body ? (document.body.innerText || '') : '';
                 var hasStuck = bodyTxt.indexOf('Still sending') !== -1 || bodyTxt.indexOf('Connecting...') !== -1;
-                if (hasStop || hasStuck || hasAtts) return true;
+                if (hasStop || hasStuck || hasAtts || window.__museReferenceAttempt) return true;
                 if (forChat) {
                     return bubbleCount >= 24;
                 }
@@ -2578,7 +2578,26 @@ class MuseEngine:
         return null;
     })"""
 
-    _UPLOAD_STATUS_JS = "(function(){" + _UPLOAD_CONTROLS_JS + """
+    _PREVIEWS_JS = _UPLOAD_CONTROLS_JS + """
+        function previews(root){
+            if (!root) return [];
+            return Array.from(root.querySelectorAll('img[src^="blob:"], img[src^="data:image/"]')).filter(function(img){
+                return !img.closest(bubble) && img.closest('form') === root.closest('form');
+            });
+        }
+        function visible(node){
+            return !node.closest('[hidden], [inert], [aria-hidden="true"]') &&
+                node.checkVisibility({opacityProperty:true, visibilityProperty:true});
+        }
+    """
+
+    _START_REFERENCE_JS = "(function(){" + _PREVIEWS_JS + """
+        var root = __composerRoots().pop();
+        window.__museReferenceAttempt = {before:new Set(previews(root).map(img => img.src))};
+        return true;
+    })()"""
+
+    _UPLOAD_STATUS_JS = "(function(){" + _PREVIEWS_JS + """
         var root = __composerRoots().pop();
         if (!root) return 'no-composer';
         function has(selector, check){
@@ -2586,16 +2605,51 @@ class MuseEngine:
                 return !node.closest(bubble) && node.closest('form') === root.closest('form') && (!check || check(node));
             });
         }
-        if (has('[role="alert"]')) return 'alert';
-        if (has('[role="progressbar"], progress, [aria-busy="true"]')) return 'busy';
-        if (has('img[src^="blob:"], img[src^="data:image/"]')) return 'preview';
+        if (has('[role="alert"]', visible)) return 'alert';
+        if (has('[role="progressbar"], progress, [aria-busy="true"]', visible)) return 'busy';
+        var attempt = window.__museReferenceAttempt;
+        var fresh = previews(root).filter(img => visible(img) && (!attempt || !attempt.before.has(img.src)));
+        if (fresh.length > 1) return 'multiple';
+        if (fresh.length) {
+            var img = fresh[0];
+            if (!img.complete || !img.naturalWidth || img.currentSrc !== img.src) return 'unreadable';
+            if (attempt && attempt.source === img.src) return attempt.status;
+            return 'preview';
+        }
         if (has('input[type="file"]', function(node){return node.files.length;})) return 'selected';
         return 'no-preview';
     })()"""
 
-    def _upload_status(self):
+    _VERIFY_PREVIEW_JS = "(async function(size, digest){" + _PREVIEWS_JS + """
+        var attempt = window.__museReferenceAttempt;
+        if (!attempt) return false;
+        var fresh = previews(__composerRoots().pop()).filter(img => visible(img) && !attempt.before.has(img.src));
+        if (fresh.length !== 1) return false;
+        var source = fresh[0].src;
+        attempt.source = source;
+        attempt.status = 'unreadable';
+        try {
+            var response = await fetch(source, {signal:AbortSignal.timeout(2000)});
+            if (!response.ok) return false;
+            var blob = await response.blob();
+            if (blob.size !== size) {
+                attempt.status = 'mismatch';
+                return false;
+            }
+            var hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+            var hex = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2,'0')).join('');
+            attempt.status = hex === digest ? 'verified' : 'mismatch';
+        } catch (_) { return false; }
+        return true;
+    })"""
+
+    def _upload_status(self, image_check=None):
         status = self.page.js(self._UPLOAD_STATUS_JS)
-        return status if status in ('no-composer', 'alert', 'busy', 'preview', 'selected', 'no-preview') else 'unknown'
+        if status == 'preview' and image_check:
+            self.page.js(f'{self._VERIFY_PREVIEW_JS}(...{json.dumps(image_check)})', await_promise=True)
+            status = self.page.js(self._UPLOAD_STATUS_JS)
+        return status if status in ('no-composer', 'alert', 'busy', 'preview', 'selected', 'no-preview',
+                                    'multiple', 'verified', 'mismatch', 'unreadable') else 'unknown'
 
     _PASTE_IMAGE_JS = "(function(encoded, mime, filename){" + _UPLOAD_CONTROLS_JS + """
         var root = __composerRoots()[0];
@@ -2614,21 +2668,25 @@ class MuseEngine:
         }));
     })"""
 
-    def _retry_single_image(self, path, data, mime):
-        status = self._upload_status()
-        if status in ('preview', 'busy', 'no-composer'):
+    def _retry_single_image(self, path, data, mime, status):
+        if status not in ('selected', 'no-preview'):
             return 'wait'
-        if status in ('selected', 'no-preview') and len(data) <= 8 * _MIB:
+        if len(data) <= 8 * _MIB:
             args = json.dumps([base64.b64encode(data).decode('ascii'), mime, os.path.basename(path)])
             if self.page.js(f'{self._PASTE_IMAGE_JS}(...{args})') is True:
                 return 'paste'
             time.sleep(0.3)
-            if self.page.js(self._ATTACHED_COUNT_JS):
+            if self.page.js(self._ATTACHED_COUNT_JS) or self._upload_status() not in ('selected', 'no-preview'):
                 return 'paste'
         self._set_input_files([path])
         return 'input'
 
-    _ATTACHED_COUNT_JS = "(function(){" + _UPLOAD_CONTROLS_JS + "return attachmentButtons().length;})()"
+    _ATTACHED_COUNT_JS = "(function(){" + _PREVIEWS_JS + """
+        var count = attachmentButtons().length;
+        var attempt = window.__museReferenceAttempt;
+        if (count || !attempt || attempt.status !== 'verified') return count;
+        return previews(__composerRoots().pop()).filter(img => visible(img) && img.src === attempt.source).length;
+    })()"""
     _CLEAR_ATTACHMENTS_JS = "(function(){" + _UPLOAD_CONTROLS_JS + """
         attachmentButtons().forEach(function(btn){ btn.click(); });
     })()"""
@@ -2701,6 +2759,10 @@ class MuseEngine:
             # DOM.setFileInputFiles calls do not overwrite React's in-flight upload state.
             deadline = time.monotonic() + max(30.0, 15.0 * len(file_paths))
             attached_count = 0
+            image_check = None
+            if len(files) == 1 and files[0][2].startswith('image/'):
+                image_check = (len(files[0][1]), next(iter(hashes)))
+                self.page.js(self._START_REFERENCE_JS)
             for expected, path in enumerate(file_paths, 1):
                 try:
                     self._set_input_files([path])
@@ -2713,11 +2775,19 @@ class MuseEngine:
                 while time.monotonic() < deadline:
                     attached_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
                     if attached_count >= expected:
+                        if image_check and self._upload_status() == 'busy':
+                            time.sleep(0.3)
+                            continue
                         break
-                    if retry is None and time.monotonic() >= retry_at:
+                    if time.monotonic() >= retry_at and (image_check or retry is None):
                         try:
-                            if len(files) == 1 and files[0][2].startswith('image/'):
-                                retry = self._retry_single_image(path, files[0][1], files[0][2])
+                            if image_check:
+                                status = self._upload_status(image_check)
+                                if status == 'verified':
+                                    attached_count = 1
+                                    break
+                                if retry in (None, 'wait'):
+                                    retry = self._retry_single_image(path, files[0][1], files[0][2], status)
                             else:
                                 self._set_input_files([path])
                                 retry = 'input'
@@ -2734,7 +2804,8 @@ class MuseEngine:
             time.sleep(0.5)
             if len(file_paths) == 1:
                 final_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
-                if final_count != 1:
+                final_status = self._upload_status() if image_check else None
+                if final_count != 1 or final_status in ('multiple', 'busy', 'alert'):
                     raise MuseGenerationError(
                         f"参考素材上传未确认（{final_count}/1），已停止生成 [ref:unstable/{retry or 'none'}]")
             return {"dir": upload_dir, "hashes": hashes}
