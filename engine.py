@@ -2785,6 +2785,30 @@ class MuseEngine:
         self.page.send("DOM.setFileInputFiles",
                        {"files": paths, "objectId": object_id}, timeout=60)
 
+    def _confirm_single_image(self, image_check, hashes, deadline, retry):
+        previous = None
+        while True:
+            status = self._upload_status(image_check)
+            count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
+            if count > 1 or status in ('multiple', 'alert', 'mismatch'):
+                break
+            current = None
+            if count == 1 and status == 'verified':
+                digest = self.page.js('window.__museReferenceAttempt?.previewHash')
+                if isinstance(digest, str) and len(digest) == 64:
+                    hashes.add(digest)
+                    current = digest
+            elif count == 1 and status in ('selected', 'no-preview', 'unknown'):
+                current = 'button'
+            if current and current == previous:
+                return
+            if time.monotonic() >= deadline:
+                break
+            previous = current
+            time.sleep(0.5 if current else 0.3)
+        raise MuseGenerationError(
+            f"参考素材上传未确认（{count}/1），已停止生成 [ref:unstable/{retry or 'none'}] [state:{status}]")
+
     def _attach_images(self, image_data: list[str]) -> dict | None:
         """逐个附加参考素材（图片/视频/音频/文档），并确认全部进入输入框。
 
@@ -2870,10 +2894,6 @@ class MuseEngine:
                             if image_check:
                                 status = self._upload_status(image_check)
                                 if status == 'verified':
-                                    preview_hash = self.page.js('window.__museReferenceAttempt?.previewHash')
-                                    if isinstance(preview_hash, str) and len(preview_hash) == 64:
-                                        hashes.add(preview_hash)
-                                    attached_count = 1
                                     break
                                 if retry in (None, 'wait'):
                                     retry = self._retry_single_image(path, files[0][1], files[0][2], status)
@@ -2890,11 +2910,13 @@ class MuseEngine:
                         f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成 [ref:{self._upload_status()}/{retry or 'none'}]")
                 if expected < len(file_paths):
                     time.sleep(0.25)
-            time.sleep(0.5)
-            if len(file_paths) == 1:
+            if image_check:
+                self._confirm_single_image(image_check, hashes, deadline, retry)
+            else:
+                time.sleep(0.5)
+            if not image_check and len(file_paths) == 1:
                 final_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
-                final_status = self._upload_status() if image_check else None
-                if final_count != 1 or final_status in ('multiple', 'busy', 'alert'):
+                if final_count != 1:
                     raise MuseGenerationError(
                         f"参考素材上传未确认（{final_count}/1），已停止生成 [ref:unstable/{retry or 'none'}]")
             return {"dir": upload_dir, "hashes": hashes}

@@ -200,6 +200,38 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     assert page.js('window.pastes') == 2
                 else:
                     raise AssertionError('unconfirmed paste accepted')
+                for transition in ('replace', 'lost', 'wrong'):
+                    page.js('''document.body.innerHTML = `<section><textarea></textarea><input type="file"></section>`;
+                        window.uploads = 0;
+                        document.querySelector('textarea').onpaste = () => window.uploads++;
+                        document.querySelector('input').onchange = event => {
+                            window.uploads++;
+                            const img = new Image();
+                            img.src = URL.createObjectURL(event.target.files[0]);
+                            event.target.parentNode.append(img);
+                        }''')
+                    phase = [0]
+                    def rerender(seconds):
+                        if phase[0] == 0 and page.js('window.uploads && window.__museReferenceAttempt?.status') == 'verified':
+                            page.js("document.querySelector('img').remove()")
+                            phase[0] = 1
+                        elif phase[0] == 1 and transition != 'lost':
+                            page.js('''{ const replacement = new Image();
+                                replacement.src = %s.toDataURL('image/jpeg', 0.75);
+                                document.querySelector('section').append(replacement); }''' % (
+                                    'product' if transition == 'replace' else "document.createElement('canvas')"))
+                            phase[0] = 2
+                        advance(seconds)
+                    with patch.object(module.time, 'sleep', rerender):
+                        try:
+                            upload_info = engine._attach_images(['fixture'])
+                        except module.MuseGenerationError as exc:
+                            assert transition != 'replace' and '[ref:unstable/' in str(exc), (transition, exc)
+                        else:
+                            shutil.rmtree(upload_info['dir'])
+                            assert transition == 'replace' and len(upload_info['hashes']) == 2, (
+                                transition, phase, len(upload_info['hashes']), engine._upload_status())
+                    assert page.js('window.uploads') == 1
                 accepted = ('blob', 'data', 'busy', 'thumbnail', 'jpeg')
                 for mode in (*accepted, 'mismatch', 'multiple', 'alert', 'unreadable'):
                     page.js('''document.body.innerHTML = '<section><textarea></textarea><input type="file"></section>';
