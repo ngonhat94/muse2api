@@ -1,6 +1,7 @@
 """Actual Chromium regression: composer scoping and CDP file uploads. No Muse login."""
 import argparse
 import ast
+import base64
 import importlib.util
 import json
 import os
@@ -13,6 +14,7 @@ import sys
 import tempfile
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 import requests
 
 parser = argparse.ArgumentParser()
@@ -103,6 +105,56 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
             assert page.js(count_script) == 0
             assert page.js("document.querySelectorAll('.chat-user-bubble button').length") == 1
             assert page.js("document.querySelectorAll('section button[hidden]').length") == 1
+            page.js('''document.body.innerHTML = `
+                <form hidden><textarea></textarea><input type="file"></form>
+                <section><textarea></textarea><input type="file" accept="video/*">
+                <input type="file" accept=".png, image/jpeg" id="photo"></section>`;
+                window.received = 0;
+                document.querySelector('#photo').onchange = () => window.received++;
+                document.querySelector('section textarea').onpaste = event => {
+                    event.preventDefault();
+                    const file = event.clipboardData.files[0];
+                    file.text().then(text => {
+                        if (text === 'synthetic' && file.type === 'image/png') {
+                            const button = document.createElement('button');
+                            button.title = 'Remove attachment';
+                            button.setAttribute('aria-label', 'Close');
+                            event.target.parentNode.appendChild(button);
+                        }
+                    });
+                }''')
+            engine._normalize_image = lambda value: (base64.b64encode(b'synthetic'), 'image/png')
+            clock = [0.0]
+            def advance(seconds):
+                clock[0] += seconds
+                time.sleep(.005)
+            with patch.object(module, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=advance)):
+                upload_info = engine._attach_images(['fixture'])
+                shutil.rmtree(upload_info['dir'])
+                assert page.js('window.received') == 1 and page.js(count_script) == 1
+                assert page.js('Array.from(document.querySelectorAll("input"), node=>node.files.length)') == [0, 0, 1]
+                page.js('''document.querySelector('section button').remove();
+                    document.querySelector('section').insertAdjacentHTML('beforeend', '<img src="data:image/png;base64,eA==">')''')
+                try:
+                    engine._attach_images(['fixture'])
+                except module.MuseGenerationError as exc:
+                    assert '[ref:preview/wait]' in str(exc), exc
+                else:
+                    raise AssertionError('unconfirmed preview accepted')
+                assert page.js('window.received') == 2
+                page.js('''document.querySelector('section img').remove();
+                    document.querySelector('section textarea').onpaste = event => {
+                        event.preventDefault();
+                        event.target.parentNode.insertAdjacentHTML('beforeend',
+                            '<button title="Remove attachment"></button>'.repeat(2));
+                    }''')
+                try:
+                    engine._attach_images(['fixture'])
+                except module.MuseGenerationError as exc:
+                    assert '[ref:unstable/paste]' in str(exc), exc
+                else:
+                    raise AssertionError('duplicate attachments accepted')
+                assert not list(Path(home).glob('muse2api-refs-*'))
             print("PASS: old/new layouts, history exclusion, correct input and actual file bytes", flush=True)
     finally:
         if page:

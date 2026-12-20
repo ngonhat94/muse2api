@@ -2528,7 +2528,9 @@ class MuseEngine:
             var ov = document.querySelector('[data-testid="hatch-composer-placeholder-overlay"]');
             var legacy = ov ? (ov.closest('form') || ov.parentElement.parentElement.parentElement) : null;
             if (legacy) return [legacy];
-            var ta = document.querySelector('textarea');
+            var ta = Array.from(document.querySelectorAll('textarea')).find(function(node){
+                return node.getClientRects().length && !node.closest('[inert], [hidden], [aria-hidden="true"]');
+            });
             if (!ta) return [];
             var form = ta.closest('form');
             if (form) return [form];
@@ -2544,8 +2546,10 @@ class MuseEngine:
             var rx = /^(?:remove\s*attachment\b|remove\s+(?:image|file)(?:$|:|\s+\d+$)|移除附件|删除附件|移除图片|删除图片|(?:xóa|gỡ)\s+(?:ảnh|tệp đính kèm)(?:$|:|\s+\d+$))/i;
             for (var root of __composerRoots()) {
                 var buttons = Array.from(root.querySelectorAll('button, [role="button"]')).filter(function(btn){
-                    var label = btn.getAttribute('aria-label') || btn.title || '';
-                    return !btn.closest(bubble) && rx.test(label.trim());
+                    if (btn.closest(bubble) || btn.closest('form') !== root.closest('form')) return false;
+                    return [btn.getAttribute('aria-label'), btn.title].some(function(label){
+                        return label && rx.test(label.trim());
+                    });
                 });
                 if (buttons.length) return buttons;
             }
@@ -2553,15 +2557,76 @@ class MuseEngine:
         }
     """
 
-    _FILE_INPUT_JS = "(function(){" + _UPLOAD_CONTROLS_JS + """
+    _FILE_INPUT_JS = "(function(mime, ext){" + _UPLOAD_CONTROLS_JS + """
         var inputs = Array.from(document.querySelectorAll('input[type="file"]'));
         var roots = __composerRoots();
-        for (var r of roots) {
-            var hit = inputs.find(function(x){ return r.contains(x) && !x.disabled && !x.closest(bubble); });
-            if (hit) return hit;
+        for (var root of roots) {
+            var candidates = inputs.filter(function(input){
+                return root.contains(input) && input.form === root.closest('form') &&
+                    !input.matches(':disabled') && !input.closest(bubble) && !input.closest('[inert]');
+            });
+            var match = candidates.find(function(input){
+                return input.accept.toLowerCase().split(',').some(function(token){
+                    token = token.trim();
+                    return token === ext || token === mime || token === mime.split('/')[0] + '/*';
+                });
+            });
+            if (match) return match;
+            var generic = candidates.find(function(input){return !input.accept || input.accept === '*/*';});
+            if (generic) return generic;
         }
         return null;
+    })"""
+
+    _UPLOAD_STATUS_JS = "(function(){" + _UPLOAD_CONTROLS_JS + """
+        var root = __composerRoots().pop();
+        if (!root) return 'no-composer';
+        function has(selector, check){
+            return Array.from(root.querySelectorAll(selector)).some(function(node){
+                return !node.closest(bubble) && node.closest('form') === root.closest('form') && (!check || check(node));
+            });
+        }
+        if (has('[role="alert"]')) return 'alert';
+        if (has('[role="progressbar"], progress, [aria-busy="true"]')) return 'busy';
+        if (has('img[src^="blob:"], img[src^="data:image/"]')) return 'preview';
+        if (has('input[type="file"]', function(node){return node.files.length;})) return 'selected';
+        return 'no-preview';
     })()"""
+
+    def _upload_status(self):
+        status = self.page.js(self._UPLOAD_STATUS_JS)
+        return status if status in ('no-composer', 'alert', 'busy', 'preview', 'selected', 'no-preview') else 'unknown'
+
+    _PASTE_IMAGE_JS = "(function(encoded, mime, filename){" + _UPLOAD_CONTROLS_JS + """
+        var root = __composerRoots()[0];
+        if (!root || attachmentButtons().length) return false;
+        var target = Array.from(root.querySelectorAll('textarea')).find(function(node){
+            return node.getClientRects().length && !node.disabled && !node.readOnly &&
+                !node.closest(bubble) && !node.closest('[inert], [hidden], [aria-hidden="true"]');
+        });
+        if (!target) return false;
+        var bytes = Uint8Array.from(atob(encoded), function(ch){return ch.charCodeAt(0);});
+        var transfer = new DataTransfer();
+        transfer.items.add(new File([bytes], filename, {type:mime}));
+        target.focus();
+        return !target.dispatchEvent(new ClipboardEvent('paste', {
+            clipboardData: transfer, bubbles: true, cancelable: true
+        }));
+    })"""
+
+    def _retry_single_image(self, path, data, mime):
+        status = self._upload_status()
+        if status in ('preview', 'busy', 'no-composer'):
+            return 'wait'
+        if status in ('selected', 'no-preview') and len(data) <= 8 * _MIB:
+            args = json.dumps([base64.b64encode(data).decode('ascii'), mime, os.path.basename(path)])
+            if self.page.js(f'{self._PASTE_IMAGE_JS}(...{args})') is True:
+                return 'paste'
+            time.sleep(0.3)
+            if self.page.js(self._ATTACHED_COUNT_JS):
+                return 'paste'
+        self._set_input_files([path])
+        return 'input'
 
     _ATTACHED_COUNT_JS = "(function(){" + _UPLOAD_CONTROLS_JS + "return attachmentButtons().length;})()"
     _CLEAR_ATTACHMENTS_JS = "(function(){" + _UPLOAD_CONTROLS_JS + """
@@ -2570,11 +2635,14 @@ class MuseEngine:
 
     def _set_input_files(self, paths: list[str]):
         """用 CDP 直接把磁盘文件交给上传控件（大视频不再经 base64 注入页面）。"""
+        ext = os.path.splitext(paths[0])[1].lower()
+        mime = next((kind for kind, suffix in REFERENCE_MIME_EXT.items() if suffix == ext),
+                    mimetypes.guess_type(paths[0])[0] or 'application/octet-stream')
         res = self.page.send("Runtime.evaluate", {
-            "expression": self._FILE_INPUT_JS, "returnByValue": False})
+            "expression": f"{self._FILE_INPUT_JS}({json.dumps(mime)}, {json.dumps(ext)})", "returnByValue": False})
         object_id = (res.get("result", {}).get("result", {}) or {}).get("objectId")
         if not object_id:
-            raise MuseGenerationError("找不到上传控件，已停止生成")
+            raise MuseGenerationError("找不到上传控件，已停止生成 [ref:no-compatible-input]")
         self.page.send("Runtime.callFunctionOn", {
             "objectId": object_id, "functionDeclaration": "function(){this.value='';}"})
         self.page.send("DOM.setFileInputFiles",
@@ -2641,15 +2709,18 @@ class MuseEngine:
                 except Exception as e:
                     raise MuseGenerationError("附加参考素材失败，已停止生成") from e
                 retry_at = time.monotonic() + 8.0
-                retried = False
+                retry = None
                 while time.monotonic() < deadline:
                     attached_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
                     if attached_count >= expected:
                         break
-                    if not retried and time.monotonic() >= retry_at:
-                        retried = True
+                    if retry is None and time.monotonic() >= retry_at:
                         try:
-                            self._set_input_files([path])
+                            if len(files) == 1 and files[0][2].startswith('image/'):
+                                retry = self._retry_single_image(path, files[0][1], files[0][2])
+                            else:
+                                self._set_input_files([path])
+                                retry = 'input'
                         except MuseGenerationError:
                             raise
                         except Exception as e:
@@ -2657,10 +2728,15 @@ class MuseEngine:
                     time.sleep(0.3)
                 else:
                     raise MuseGenerationError(
-                        f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成")
+                        f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成 [ref:{self._upload_status()}/{retry or 'none'}]")
                 if expected < len(file_paths):
                     time.sleep(0.25)
             time.sleep(0.5)
+            if len(file_paths) == 1:
+                final_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
+                if final_count != 1:
+                    raise MuseGenerationError(
+                        f"参考素材上传未确认（{final_count}/1），已停止生成 [ref:unstable/{retry or 'none'}]")
             return {"dir": upload_dir, "hashes": hashes}
         except Exception:
             shutil.rmtree(upload_dir, ignore_errors=True)
