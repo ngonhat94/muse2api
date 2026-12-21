@@ -99,12 +99,24 @@ jobs:
           test "$INSTABOX_MACHINE_ID" = m_agq7oogrt4nfem7wmwfcgpvanm
           test "$DEPLOY_PATH" = /data/home/muse2api-production
           test "$CONTAINER_NAME" = muse2api-production
-          instabox exec "$INSTABOX_MACHINE_ID" -- "mkdir -p '$DEPLOY_PATH/uploads' '$DEPLOY_PATH/bin'"
+          parts="$DEPLOY_PATH/uploads/$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          archive="$DEPLOY_PATH/uploads/$GITHUB_SHA.tar.gz"
+          instabox exec "$INSTABOX_MACHINE_ID" -- "mkdir -p '$DEPLOY_PATH/bin' '$parts'"
           cleanup() {
-            instabox exec "$INSTABOX_MACHINE_ID" -- "rm -f '$DEPLOY_PATH/uploads/$GITHUB_SHA.tar.gz' '$DEPLOY_PATH/bin/release-$GITHUB_SHA.py'" || true
+            instabox exec "$INSTABOX_MACHINE_ID" -- "rm -f '$parts'/part-* '$archive' '$DEPLOY_PATH/bin/release-$GITHUB_SHA.py'; rmdir '$parts'" || true
           }
           trap cleanup EXIT
-          instabox cp backend-image.tar.gz "$INSTABOX_MACHINE_ID:$DEPLOY_PATH/uploads/$GITHUB_SHA.tar.gz"
+          digest=$(sha256sum backend-image.tar.gz | cut -d' ' -f1)
+          split -b 32M -d -a 4 backend-image.tar.gz part-
+          for part in part-????; do
+            for attempt in 1 2 3; do
+              echo "Uploading $part (attempt $attempt)"
+              if timeout 90s instabox cp "$part" "$INSTABOX_MACHINE_ID:$parts/$part"; then break; fi
+              if [[ $attempt == 3 ]]; then exit 1; fi
+              sleep 5
+            done
+          done
+          instabox exec "$INSTABOX_MACHINE_ID" -- "cat '$parts'/part-???? > '$archive' && echo '$digest  $archive' | sha256sum -c - && rm -f '$parts'/part-????"
           instabox cp deploy/instabox_release.py "$INSTABOX_MACHINE_ID:$DEPLOY_PATH/bin/release-$GITHUB_SHA.py"
           instabox exec "$INSTABOX_MACHINE_ID" --timeout 600 -- python3 "$DEPLOY_PATH/bin/release-$GITHUB_SHA.py" --root "$DEPLOY_PATH" --name "$CONTAINER_NAME" --sha "$GITHUB_SHA" --archive "$DEPLOY_PATH/uploads/$GITHUB_SHA.tar.gz" --public-url "$PUBLIC_URL"
           curl --fail --retry 5 --retry-delay 5 --max-time 30 "$PUBLIC_URL/healthz"
