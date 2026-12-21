@@ -2883,7 +2883,7 @@ class MuseEngine:
             f"参考素材上传未确认（{count}/1），已停止生成 [ref:unstable/{retry or 'none'}] [state:{status}]")
 
     _NEW_THREAD_URL = 'https://muse.ai/thread/new'
-    _REFERENCE_PAGE_JS = "(function(url, fresh){" + _PREVIEWS_JS + """
+    _REFERENCE_PAGE_JS = "(function(url, fresh, reconnect){" + _PREVIEWS_JS + """
         if (document.readyState !== 'complete') return 'loading';
         if (location.origin !== new URL(url).origin) return 'other-origin';
         if (location.pathname === '/login' || Array.from(document.querySelectorAll('input[type="password"]')).some(visible)) return 'login';
@@ -2894,15 +2894,32 @@ class MuseEngine:
         if (Array.from(document.querySelectorAll('[contenteditable="true"]')).some(visible)) return 'alternate-editor';
         var alerts = Array.from(document.querySelectorAll('[role="alert"]')).filter(activeAlert);
         if (alerts.length) {
-            var message = alerts.map(node => node.innerText + ' ' + (node.getAttribute('aria-label') || '')).join(' ');
+            var message = alerts.map(node => [node.innerText, node.getAttribute('aria-label'),
+                ...(node.getAttribute('aria-labelledby') || '').split(' ').map(id => document.getElementById(id)?.innerText)
+            ].join(' ')).join(' ').trim();
             if (/sign[ -]?in|log[ -]?in|session expired|登录|会话已过期/i.test(message)) return 'alert-login';
             if (/rate limit|too many requests|quota|insufficient credits|额度不足|请求过于频繁/i.test(message)) return 'alert-limit';
             if (/blocked|forbidden|access denied|captcha|verify|verification|suspended|验证|封禁|禁止访问/i.test(message)) return 'alert-blocked';
             if (document.querySelector('textarea')) return 'alert-with-editor';
             if (window.__museReferenceAttempt || Array.from(document.querySelectorAll('input[type="file"]')).some(node => node.files.length) ||
                 alerts.some(node => node.querySelector('form,input,[role="textbox"]'))) return 'alert-in-use';
-            if (/network error|connection lost|failed to fetch|offline|网络错误|连接失败/i.test(message)) return 'alert-network';
+            if (/maintenance|service unavailable|overloaded|at capacity|temporarily unavailable|维护中|服务不可用/i.test(message)) return 'alert-service';
+            if (/workspace (?:is )?(?:disabled|unavailable|not found)|no workspace|工作区不可用/i.test(message)) return 'alert-workspace';
+            if (/starting|waking up|initializing|reconnecting|正在启动|正在连接/i.test(message)) return 'alert-starting';
+            if (/network error|connection (?:lost|failed|closed)|failed to fetch|offline|disconnected|(?:failed|unable) to connect|网络错误|连接失败|连接已断开/i.test(message)) {
+                var buttons = alerts.length === 1 ? Array.from(alerts[0].querySelectorAll('button')).filter(visible) : [];
+                var button = buttons[0];
+                if (reconnect && buttons.length === 1 && !button.form && !button.matches(':disabled,[aria-disabled="true"]') &&
+                    !button.closest('a,form') && /^(reconnect|重新连接)$/i.test((button.getAttribute('aria-label') || button.innerText).trim()) &&
+                    !/send|submit|generate|发送|生成/i.test(message)) {
+                    button.click();
+                    return 'reconnecting';
+                }
+                return 'alert-network';
+            }
             if (/application error|client-side exception|failed to load|something went wrong/i.test(message)) return 'alert-page-error';
+            if (!message) return 'alert-icon';
+            if (alerts.some(node => node.querySelector('button,a'))) return 'alert-action';
             return 'alert-no-editor';
         }
         if (!document.querySelector('textarea')) return 'missing-textarea';
@@ -2918,18 +2935,24 @@ class MuseEngine:
         return 'ready';
     })"""
 
-    def _reference_page_state(self, fresh=False):
-        args = json.dumps([self._NEW_THREAD_URL, fresh])
+    def _reference_page_state(self, fresh=False, *, reconnect=False):
+        args = json.dumps([self._NEW_THREAD_URL, fresh, reconnect])
         state = self.page.js(self._REFERENCE_PAGE_JS + '(...' + args + ')')
         return state if isinstance(state, str) else 'loading'
 
-    _RECOVERABLE_BEFORE_UPLOAD = ('missing-textarea', 'alert-no-editor', 'alert-network', 'alert-page-error')
+    _RECOVERABLE_BEFORE_UPLOAD = ('missing-textarea', 'alert-no-editor', 'alert-network', 'alert-page-error',
+                                  'alert-action', 'alert-icon')
 
-    def _wait_reference_page(self, deadline, stop_event, stage):
-        until = min(deadline, time.monotonic() + 12.0)
+    def _wait_reference_page(self, deadline, stop_event, stage, *, reconnect=False):
+        started = time.monotonic()
+        until = min(deadline, started + 12.0)
         previous = None
         while time.monotonic() < until and not (stop_event and stop_event.is_set()):
-            state = self._reference_page_state(fresh=stage == 'restore')
+            state = self._reference_page_state(fresh=stage == 'restore', reconnect=reconnect)
+            if state == 'reconnecting':
+                reconnect = False
+            if state in ('reconnecting', 'alert-starting'):
+                until = min(deadline, started + 45.0)
             if state == previous == 'ready':
                 return True
             previous = state
@@ -2940,21 +2963,32 @@ class MuseEngine:
             previous = 'stopped'
         if stage == 'before-upload' and previous in self._RECOVERABLE_BEFORE_UPLOAD:
             return False
-        raise MuseGenerationError(f'Muse editor unavailable [ref:{stage}] [state:{previous or "timeout"}]')
+        detail = ''
+        if previous in ('alert-no-editor', 'alert-action', 'alert-icon'):
+            status = self.page.js("performance.getEntriesByType('navigation')[0]?.responseStatus")
+            if isinstance(status, int) and 100 <= status <= 599:
+                detail = f' [page-http:{status}]'
+            hydrated = self.page.js("document.querySelector('[data-hatch-shell-hydration-state]')?.getAttribute('data-hatch-shell-hydration-state')")
+            detail += ' [shell:absent]' if not hydrated else ' [shell:ready]' if hydrated == 'hydrated' else ' [shell:loading]'
+        raise MuseGenerationError(f'Muse editor unavailable [ref:{stage}] [state:{previous or "timeout"}]{detail}')
 
     def _restore_reference_page(self, deadline, stop_event, *, before_upload=False):
         if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
             return False
         allowed = self._RECOVERABLE_BEFORE_UPLOAD if before_upload else ('missing-textarea',)
-        if self._reference_page_state() not in allowed:
+        state = self._reference_page_state()
+        if state not in allowed:
             return False
         if not before_upload and self.page.js('!!window.__museReferenceAttempt') is not True:
             return False
-        self.page.send('Page.navigate', {'url': self._NEW_THREAD_URL})
+        if state.startswith('alert-') and self.page.js('location.href') == self._NEW_THREAD_URL:
+            self.page.send('Page.reload', {'ignoreCache': True})
+        else:
+            self.page.send('Page.navigate', {'url': self._NEW_THREAD_URL})
         remaining = min(12.0, deadline - time.monotonic())
         if remaining > 0:
             self._wait_ws_ready(self.page, timeout=remaining)
-        self._wait_reference_page(deadline, stop_event, 'restore')
+        self._wait_reference_page(deadline, stop_event, 'restore', reconnect=before_upload)
         return True
 
     def _attach_images(self, image_data: list[str], *, recovery_deadline=None, stop_event=None) -> dict | None:

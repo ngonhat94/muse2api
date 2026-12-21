@@ -396,7 +396,7 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                 page.js('document.querySelector("textarea")?.remove(); document.body.insertAdjacentHTML("beforeend", \'<div role="alert">Unavailable</div>\')')
                 assert engine._reference_page_state() == 'alert-in-use'
                 assert not engine._restore_reference_page(clock[0] + 120, None, before_upload=True)
-                page.js('window.__testOldDocument = true; delete window.__museReferenceAttempt; document.body.innerHTML = \'<div role="alert">Unavailable</div>\'')
+                page.js('history.replaceState(null,"","/json/version"); window.__testOldDocument = true; delete window.__museReferenceAttempt; document.body.innerHTML = \'<div role="alert">Unavailable</div>\'')
                 with patch.object(page, 'send', wraps=page.send) as commands, \
                      patch.object(engine, '_wait_ws_ready', return_value=False), \
                      patch.object(engine, '_upload_reference_files') as upload:
@@ -410,8 +410,35 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                         assert '[ref:restore] [state:alert-no-editor]' in str(exc), exc
                     else:
                         raise AssertionError('persistent alert accepted')
-                    assert sum(call.args[0] == 'Page.navigate' for call in commands.call_args_list) == 1
+                    assert sum(call.args[0] in ('Page.navigate', 'Page.reload') for call in commands.call_args_list) == 1
+                    commands.assert_any_call('Page.reload', {'ignoreCache': True})
                     upload.assert_not_called()
+
+                for message, label, expected in [('Connection lost', 'Resend', 'alert-network'),
+                                                 ('Disconnected while sending', 'Reconnect', 'alert-network'),
+                                                 ('Session expired', 'Reconnect', 'alert-login'),
+                                                 ('Service unavailable', 'Reconnect', 'alert-service'),
+                                                 ('Unavailable', 'Retry', 'alert-action'),
+                                                 ('Failed to connect', 'Reconnect', 'reconnecting')]:
+                    markup = f'<div role="alert">{message}<button>{label}</button></div>'
+                    page.js('window.clicks = 0; document.body.innerHTML = ' + json.dumps(markup) +
+                            '; document.querySelector("button").onclick = () => window.clicks++')
+                    assert engine._reference_page_state() != 'reconnecting'
+                    assert page.js('window.clicks') == 0
+                    assert engine._reference_page_state(fresh=True, reconnect=True) == expected
+                    assert page.js('window.clicks') == int(expected == 'reconnecting')
+
+                page.js('window.clicks = 0')
+                started = clock[0]
+                def slow_start(seconds):
+                    advance(seconds)
+                    if clock[0] - started > 15:
+                        page.js('document.body.innerHTML = "<section><textarea></textarea></section>"')
+                    elif clock[0] - started > 2:
+                        page.js('document.body.innerHTML = \'<div role="alert">Starting workspace</div>\'')
+                with patch.object(module.time, 'sleep', slow_start):
+                    assert engine._wait_reference_page(started + 60, None, 'restore', reconnect=True)
+                assert page.js('window.clicks') == 1
 
                 for missing, repeated in (('Unavailable', False), ('Failed to fetch', False), ('', False), (None, False), (None, True)):
                     page.js('window.__testOldDocument = true; delete window.__museReferenceAttempt')
