@@ -298,11 +298,12 @@ class MuseSessionUnavailable(MuseGenerationError):
     """
 
     def __init__(self, message: str, cookies: dict | None = None,
-                 cookies_exp: dict | None = None, rotated: bool = False):
+                 cookies_exp: dict | None = None, rotated: bool = False, *, retryable: bool = False):
         super().__init__(message)
         self.cookies = cookies or {}
         self.cookies_exp = cookies_exp or {}
         self.rotated = rotated
+        self.retryable = retryable
 
 
 class MuseModelRefusalError(MuseGenerationError):
@@ -963,10 +964,13 @@ class MuseEngine:
             cur_cookies, cur_exp = clean_auth_cookies(cur_cookies, cur_exp)
             if sj.get("status") != "assigned":
                 status = sj.get("status")
+                issue = sj.get('vm_resolution_issue')
+                retryable = status == 'unavailable' and (
+                    issue is None or (isinstance(issue, dict) and issue.get('kind') == 'retryable'))
                 raise MuseSessionUnavailable(
                     f"/api/session HTTP 200 未返回 assigned 会话（status={status}）；"
                     f"工作区暂未分配，已保留 muse.ai 轮换下发的新 cookie",
-                    cur_cookies, cur_exp, rotated)
+                    cur_cookies, cur_exp, rotated, retryable=retryable)
             vm_id = sj.get("vm_id")
             vm_state = sj.get("vm_state")
             wake_ok = False
@@ -3057,13 +3061,28 @@ class MuseEngine:
         expires = {name: item['expires'] for name, item in live.items() if item.get('expires', -1) > 0}
         if not (cookies.get('hatch_sess') or cookies.get(ONE_TAP_COOKIE)) or not available():
             return False
-        try:
-            renewed = self.renew_session_http(cookies, expires, wake_vm=True,
-                                              proxy=self._ensure_local().proxy_config)
-        except MuseSessionUnavailable as exc:
-            if exc.rotated:
-                self._report_rotated_cookies(account_id, exc.cookies, exc.cookies_exp)
-            raise
+        proxy = self._ensure_local().proxy_config
+        for attempt, delay in enumerate((3, 7, 15, None), start=1):
+            try:
+                renewed = self.renew_session_http(cookies, expires, wake_vm=True, proxy=proxy,
+                                                  allow_one_tap=attempt == 1)
+                break
+            except MuseSessionUnavailable as exc:
+                cookies, expires = exc.cookies, exc.cookies_exp
+                if exc.rotated:
+                    self._report_rotated_cookies(account_id, cookies, expires)
+                if (not exc.retryable or not cookies.get('hatch_sess') or delay is None
+                        or time.monotonic() + delay + 12 >= deadline):
+                    raise MuseSessionUnavailable(
+                        f'Muse chưa cấp workspace sau {attempt} lần kiểm tra. Chưa gửi yêu cầu tạo ảnh. '
+                        'Hãy kiểm tra workspace trên muse.ai. [session:not-assigned]',
+                        cookies, expires, exc.rotated) from exc
+                if stop_event is None:
+                    time.sleep(delay)
+                elif stop_event.wait(delay):
+                    return False
+                if not available() or self._reference_page_state(fresh=True) != 'alert-page-error':
+                    return False
         if not renewed.get('ok') or not renewed.get('cookies'):
             return False
         self._report_rotated_cookies(account_id, renewed['cookies'], renewed.get('cookies_exp'))

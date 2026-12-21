@@ -136,7 +136,8 @@ def editor_fixture(status=401, path='hatch/fixture', before=True):
 
 editor = editor_fixture()
 assert editor._restore_reference_page(time.monotonic() + 120, None, before_upload=True)
-editor.renew_session_http.assert_called_once_with({'hatch_sess': OLD}, {}, wake_vm=True, proxy={'fixture': True})
+editor.renew_session_http.assert_called_once_with({'hatch_sess': OLD}, {}, wake_vm=True, proxy={'fixture': True},
+                                                 allow_one_tap=True)
 editor.cookie_sink.assert_called_once_with('acc-test', {'hatch_sess': NEW}, {})
 editor._apply_cookies.assert_called_once_with(editor.page, {'hatch_sess': NEW}, {})
 assert [entry.args[0] for entry in editor.page.send.call_args_list] == ['Page.reload', 'Page.reload']
@@ -163,4 +164,46 @@ except engine_mod.MuseAuthError:
     editor.renew_session_http.assert_called_once()
     editor._apply_cookies.assert_not_called()
 print('PASS pre-upload 401 recovery and guards')
+
+
+def workspace_fixture():
+    editor = editor_fixture()
+    editor._ensure_local().proxy_config = None
+    editor.renew_session_http = engine_mod.MuseEngine.renew_session_http
+    return editor
+
+
+editor = workspace_fixture()
+pending = response({'status': 'unavailable', 'vm_resolution_issue': {'kind': 'retryable'}}, {'hatch_sess': NEW})
+with patch('requests.get', side_effect=[pending, response({'status': 'assigned'})]) as get, \
+        patch('time.sleep') as sleep:
+    assert editor._restore_reference_page(time.monotonic() + 120, None, before_upload=True)
+    sleep.assert_called_once_with(3)
+    assert get.call_args.kwargs['headers']['Cookie'] == 'hatch_sess=' + NEW
+    assert editor._apply_cookies.call_args.args[1]['hatch_sess'] == NEW
+
+for payload, budget, count in [({'status': 'unavailable'}, 120, 4),
+                               ({'status': 'unavailable'}, 10, 1),
+                               ({'status': 'unavailable', 'vm_resolution_issue': {'kind': 'blocked'}}, 120, 1),
+                               ({'status': 'unassigned'}, 120, 1)]:
+    editor = workspace_fixture()
+    with patch('requests.get', return_value=response(payload)) as get, patch('time.sleep'):
+        try:
+            editor._restore_reference_page(time.monotonic() + budget, None, before_upload=True)
+            raise AssertionError('unassigned workspace accepted')
+        except engine_mod.MuseSessionUnavailable as exc:
+            assert '[session:not-assigned]' in str(exc)
+        assert get.call_count == count
+        editor._apply_cookies.assert_not_called()
+
+editor = workspace_fixture()
+stop = Mock()
+stop.is_set.return_value = False
+stop.wait.return_value = True
+with patch('requests.get', return_value=pending) as get:
+    assert not editor._renew_reference_editor(time.monotonic() + 120, stop)
+    get.assert_called_once()
+    assert editor.cookie_sink.call_args.args[1]['hatch_sess'] == NEW
+    editor._apply_cookies.assert_not_called()
+print('PASS workspace assignment, rotation, retry limits, deadline and cancellation')
 print("ALL SESSION COOKIE ROTATION TESTS PASSED")
