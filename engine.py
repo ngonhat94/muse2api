@@ -238,7 +238,13 @@ class _EditorSignals:
             url = urllib.parse.urlsplit(response['url'])
             status = response['status']
             if url.hostname == 'muse.ai' and type(status) is int and 400 <= status <= 599:
-                self.codes['session' if url.path == '/api/session' else resource] = status
+                key = 'session' if url.path == '/api/session' else resource
+                if self.codes.get(key) != 401:
+                    self.codes[key] = status
+                if key == 'api' and status == 401:
+                    scope = next((name for name in ('hatch', 'auth', 'api') if url.path.startswith(
+                        '/api/' if name == 'api' else f'/api/{name}/')), 'other')
+                    self.codes.setdefault('scope', scope)
         elif method == 'Network.loadingFailed' and resource and not params.get('canceled'):
             reason = params.get('errorText', '').removeprefix('net::ERR_')
             self.codes['net-' + resource] = 'cors' if params.get('corsErrorStatus') else {
@@ -1033,37 +1039,17 @@ class MuseEngine:
                         exp_val = raw_exp if raw_exp > now + 300 else (now + 300)
                 except (TypeError, ValueError):
                     exp_val = None
+            params = {"name": name, "value": value, "path": "/", "secure": True}
             if name.startswith("__Host-"):
-                params = {
-                    "name": name,
-                    "value": value,
-                    "url": "https://muse.ai/",
-                    "path": "/",
-                    "secure": True,
-                    "httpOnly": True,
-                    "sameSite": "Strict",
-                }
-                if exp_val is not None:
-                    params["expires"] = exp_val
-                try:
-                    page.send("Network.setCookie", params)
-                except Exception:  # noqa: BLE001
-                    pass
-                continue
-            for dom in (".muse.ai", "muse.ai"):
-                params = {
-                    "name": name,
-                    "value": value,
-                    "domain": dom,
-                    "path": "/",
-                    "secure": True,
-                }
-                if exp_val is not None:
-                    params["expires"] = exp_val
-                try:
-                    page.send("Network.setCookie", params)
-                except Exception:  # noqa: BLE001
-                    pass
+                params.update(url="https://muse.ai/", httpOnly=True, sameSite="Strict")
+            else:
+                params["domain"] = ".muse.ai"
+            if exp_val is not None:
+                params["expires"] = exp_val
+            try:
+                page.send("Network.setCookie", params)
+            except Exception:  # noqa: BLE001
+                pass
 
     def read_cookies(self) -> dict[str, dict]:
         """从当前页面读回 cookie（**包含 httpOnly**，这是网页 JS 做不到的）。
@@ -3054,6 +3040,49 @@ class MuseEngine:
             detail += ' [retry:clicked]' if clicked else ' [retry:skipped]'
         raise MuseGenerationError(f'Muse editor unavailable [ref:{stage}] [state:{previous or "timeout"}]{detail}')
 
+    def _renew_reference_editor(self, deadline, stop_event):
+        from store import ONE_TAP_COOKIE
+
+        account_id = self.current_acc_id
+
+        def available():
+            return time.monotonic() < deadline and not (stop_event and stop_event.is_set())
+
+        if not account_id or not available() or urllib.parse.urlsplit(self.cfg.site_url).hostname != 'muse.ai':
+            return False
+        if self._reference_page_state(fresh=True) != 'alert-page-error':
+            return False
+        live = self.read_cookies()
+        cookies = {name: item['value'] for name, item in live.items() if item.get('value')}
+        expires = {name: item['expires'] for name, item in live.items() if item.get('expires', -1) > 0}
+        if not (cookies.get('hatch_sess') or cookies.get(ONE_TAP_COOKIE)) or not available():
+            return False
+        try:
+            renewed = self.renew_session_http(cookies, expires, wake_vm=True,
+                                              proxy=self._ensure_local().proxy_config)
+        except MuseSessionUnavailable as exc:
+            if exc.rotated:
+                self._report_rotated_cookies(account_id, exc.cookies, exc.cookies_exp)
+            raise
+        if not renewed.get('ok') or not renewed.get('cookies'):
+            return False
+        self._report_rotated_cookies(account_id, renewed['cookies'], renewed.get('cookies_exp'))
+        self._last_http_renew[account_id] = time.time()
+        if not available() or self._reference_page_state(fresh=True) != 'alert-page-error':
+            return False
+        self._apply_cookies(self.page, renewed['cookies'], renewed.get('cookies_exp'))
+        signals = _EditorSignals()
+        with self.page.observe_events(signals.observe):
+            self.page.send('Page.reload', {'ignoreCache': True})
+            remaining = min(12.0, deadline - time.monotonic())
+            if remaining > 0:
+                self._wait_ws_ready(self.page, timeout=remaining)
+            try:
+                self._wait_reference_page(deadline, stop_event, 'restore')
+            except MuseGenerationError as exc:
+                raise MuseGenerationError(f'{exc} [phase:before-upload] [renew:assigned]{signals.detail()}') from exc
+        return True
+
     def _restore_reference_page(self, deadline, stop_event, *, before_upload=False):
         if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
             return False
@@ -3076,6 +3105,9 @@ class MuseEngine:
             try:
                 self._wait_reference_page(deadline, stop_event, 'restore', reconnect=before_upload)
             except MuseGenerationError as exc:
+                if before_upload and 401 in (signals.codes.get('api'), signals.codes.get('session')):
+                    if self._renew_reference_editor(deadline, stop_event):
+                        return True
                 phase = 'before-upload' if before_upload else 'after-upload'
                 raise MuseGenerationError(f'{exc} [phase:{phase}]{signals.detail()}') from exc
         return True

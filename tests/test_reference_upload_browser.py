@@ -102,6 +102,17 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
             fixture()
             engine = Engine(SimpleNamespace(profile_dir=home))
             engine.page = page
+            engine._apply_cookies(page, {'hatch_sess': 'old'})
+
+            def session_values():
+                jar = page.send('Network.getCookies', {'urls': ['https://muse.ai/']})
+                return [item['value'] for item in jar['result']['cookies'] if item['name'] == 'hatch_sess']
+
+            assert session_values() == ['old']
+            page.send('Network.setCookie', {'domain': '.muse.ai', 'path': '/', 'secure': True,
+                                            'httpOnly': True, 'name': 'hatch_sess', 'value': 'new'})
+            assert session_values() == ['new']
+            page.send('Network.clearBrowserCookies')
             upload = Path(home) / "fixture.txt"
             upload.write_text("fixture file visible to the browser")
             engine._set_input_files([str(upload)])

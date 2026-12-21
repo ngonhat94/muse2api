@@ -24,7 +24,8 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('MUSE2API_TEST_TMP', tempfil
   methods = ('start','generate','chat_stream','renew_session_http','refresh','quota','ensure_page')
   if target.endswith('test_chat_snapshots.py'):
    methods = tuple(name for name in methods if name != 'chat_stream')
-  if target.endswith(('test_session_health.py', 'test_account_proxy.py')):
+  if target.endswith(('test_session_health.py', 'test_account_proxy.py',
+                      'test_session_cookie_rotation.py', 'test_onetap_renewal.py')):
    methods = ('start','generate','chat_stream','refresh','quota')
   for name in methods:
    stack.enter_context(patch.object(engine.MuseEngine,name,deny))

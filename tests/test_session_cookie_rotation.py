@@ -4,9 +4,10 @@ import os
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import requests
 
@@ -108,4 +109,58 @@ with patch("requests.get", side_effect=get):
 after = app.store.get_account(acc3["id"])
 assert after["cookies"]["hatch_sess"] == NEW and after.get("ok") is not False
 print("PASS steady session untouched")
+
+
+def editor_fixture(status=401, path='hatch/fixture', before=True):
+    editor = app.MuseEngine(SimpleNamespace(profile_dir=os.environ['MUSE2API_HOME'], site_url='https://muse.ai/'))
+    editor.current_acc_id = 'acc-test'
+    editor._ensure_local().proxy_config = {'fixture': True}
+    editor.page = Mock()
+    editor.page.js.return_value = editor._NEW_THREAD_URL if before else True
+
+    def observe(observer):
+        observer('Network.responseReceived', {'type': 'Fetch', 'response': {
+            'url': f'https://muse.ai/api/{path}?private', 'status': status}})
+        return nullcontext()
+
+    editor.page.observe_events.side_effect = observe
+    editor.cookie_sink = Mock()
+    editor._reference_page_state = Mock(return_value='alert-page-error' if before else 'missing-textarea')
+    editor._wait_ws_ready = Mock(return_value=False)
+    editor._wait_reference_page = Mock(side_effect=[engine_mod.MuseGenerationError('fixture'), True])
+    editor.read_cookies = Mock(return_value={'hatch_sess': {'value': OLD, 'expires': -1}})
+    editor._apply_cookies = Mock()
+    editor.renew_session_http = Mock(return_value={'ok': True, 'cookies': {'hatch_sess': NEW}, 'cookies_exp': {}})
+    return editor
+
+
+editor = editor_fixture()
+assert editor._restore_reference_page(time.monotonic() + 120, None, before_upload=True)
+editor.renew_session_http.assert_called_once_with({'hatch_sess': OLD}, {}, wake_vm=True, proxy={'fixture': True})
+editor.cookie_sink.assert_called_once_with('acc-test', {'hatch_sess': NEW}, {})
+editor._apply_cookies.assert_called_once_with(editor.page, {'hatch_sess': NEW}, {})
+assert [entry.args[0] for entry in editor.page.send.call_args_list] == ['Page.reload', 'Page.reload']
+assert not editor._wait_reference_page.call_args.kwargs.get('reconnect')
+
+for status, before, attempts in [(401, True, 1), (403, True, 0), (401, False, 0)]:
+    editor = editor_fixture(status, before=before)
+    editor._wait_reference_page.side_effect = engine_mod.MuseGenerationError('fixture')
+    try:
+        editor._restore_reference_page(time.monotonic() + 120, None, before_upload=before)
+        raise AssertionError('unavailable editor accepted')
+    except engine_mod.MuseGenerationError as exc:
+        assert 'private' not in str(exc)
+        if attempts:
+            assert '[renew:assigned]' in str(exc) and '[scope:hatch]' in str(exc)
+    assert editor.renew_session_http.call_count == attempts
+
+editor = editor_fixture(path='session')
+editor.renew_session_http.side_effect = engine_mod.MuseAuthError('expired')
+try:
+    editor._restore_reference_page(time.monotonic() + 120, None, before_upload=True)
+    raise AssertionError('expired session accepted')
+except engine_mod.MuseAuthError:
+    editor.renew_session_http.assert_called_once()
+    editor._apply_cookies.assert_not_called()
+print('PASS pre-upload 401 recovery and guards')
 print("ALL SESSION COOKIE ROTATION TESTS PASSED")
