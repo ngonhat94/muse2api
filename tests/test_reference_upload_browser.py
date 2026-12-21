@@ -414,6 +414,36 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     commands.assert_any_call('Page.reload', {'ignoreCache': True})
                     upload.assert_not_called()
 
+                boundary = ('<main data-hatch-shell-hydration-state="hydrated">'
+                            '<div role="alert" class="flex items-center justify-center">'
+                            '<h2>We couldn’t load this thread</h2>{}</div></main>')
+                retry = '<button>Try again</button>'
+                for content in [retry, retry + '<a href="#">Log out</a>', '<a href="#">Retry</a>',
+                                '<button aria-label="Submit">Retry</button>', '<form>' + retry + '</form>',
+                                'Image generation failed' + retry, '<progress></progress>' + retry,
+                                'Verify identity' + retry, '<button disabled>Retry</button>']:
+                    page.js('window.clicks = 0; document.body.innerHTML = ' + json.dumps(boundary.format(content)) +
+                            '; document.querySelector("div").onclick = event => {event.preventDefault(); window.clicks++}')
+                    assert engine._reference_page_state() != 'reconnecting'
+                    assert engine._reference_page_state(fresh=True) != 'reconnecting'
+                    assert page.js('window.clicks') == 0
+                    if content != retry:
+                        assert engine._reference_page_state(fresh=True, reconnect=True) != 'reconnecting', content
+                        assert page.js('window.clicks') == 0
+                        continue
+                    try:
+                        engine._wait_reference_page(clock[0] + 60, None, 'restore', reconnect=True)
+                    except module.MuseGenerationError as exc:
+                        assert '[surface:boundary] [action:retry]' in str(exc) and 'thread' not in str(exc), exc
+                    else:
+                        raise AssertionError('persistent retry accepted')
+                    assert page.js('window.clicks') == 1
+                    page.js('''window.clicks = 0; document.querySelector('button').onclick = () => {
+                        document.body.innerHTML = '<section><textarea></textarea></section>';
+                    }''')
+                    assert engine._wait_reference_page(clock[0] + 60, None, 'restore', reconnect=True)
+                    assert page.js('window.clicks') == 1
+
                 for message, label, expected in [('Connection lost', 'Resend', 'alert-network'),
                                                  ('Disconnected while sending', 'Reconnect', 'alert-network'),
                                                  ('Session expired', 'Reconnect', 'alert-login'),

@@ -2883,7 +2883,7 @@ class MuseEngine:
             f"参考素材上传未确认（{count}/1），已停止生成 [ref:unstable/{retry or 'none'}] [state:{status}]")
 
     _NEW_THREAD_URL = 'https://muse.ai/thread/new'
-    _REFERENCE_PAGE_JS = "(function(url, fresh, reconnect){" + _PREVIEWS_JS + """
+    _REFERENCE_PAGE_JS = "(function(url, fresh, reconnect, inspectAction){" + _PREVIEWS_JS + """
         if (document.readyState !== 'complete') return 'loading';
         if (location.origin !== new URL(url).origin) return 'other-origin';
         if (location.pathname === '/login' || Array.from(document.querySelectorAll('input[type="password"]')).some(visible)) return 'login';
@@ -2897,27 +2897,46 @@ class MuseEngine:
             var message = alerts.map(node => [node.innerText, node.getAttribute('aria-label'),
                 ...(node.getAttribute('aria-labelledby') || '').split(' ').map(id => document.getElementById(id)?.innerText)
             ].join(' ')).join(' ').trim();
-            if (/sign[ -]?in|log[ -]?in|session expired|登录|会话已过期/i.test(message)) return 'alert-login';
-            if (/rate limit|too many requests|quota|insufficient credits|额度不足|请求过于频繁/i.test(message)) return 'alert-limit';
-            if (/blocked|forbidden|access denied|captcha|verify|verification|suspended|验证|封禁|禁止访问/i.test(message)) return 'alert-blocked';
+            var actions = alerts.flatMap(node => Array.from(node.querySelectorAll('button,a,[role="button"],[role="link"]')).filter(visible));
+            var button = actions[0];
+            var label = button?.innerText?.trim() || '';
+            var aria = button?.getAttribute('aria-label')?.trim();
+            var kind = !button ? 'none' : actions.length > 1 ? 'multiple' :
+                aria && label && aria !== label ? 'conflict' : 'unknown';
+            if (kind === 'unknown') {
+                var names = {retry:/^(try again|retry|thử lại|重试)$/i, reconnect:/^(reconnect|kết nối lại|重新连接)$/i,
+                    reload:/^(refresh|reload)( page)?$|^(tải lại|刷新)$/i, login:/^(sign in|log in|đăng nhập|登录)$/i,
+                    logout:/^(log out|sign out|đăng xuất|退出登录)$/i, close:/^(dismiss|close|đóng|关闭)$/i,
+                    support:/^(contact support|help|learn more)$/i, workspace:/^(switch|select|open) workspace$/i};
+                kind = Object.keys(names).find(key => names[key].test(label || aria || '')) || 'unknown';
+            }
+            var heading = alerts[0].querySelector('h2,h3');
+            var boundary = alerts.length === 1 && heading && visible(heading) &&
+                alerts[0].matches('div.flex.items-center.justify-center');
+            if (inspectAction) return '[surface:' + (boundary ? 'boundary' : 'other') + '] [action:' + kind +
+                (button?.closest('a,[role="link"]') ? '-link' : '') + ']';
+            if (/sign[ -]?in|log[ -]?in|session expired|đăng nhập|登录|会话已过期/i.test(message) || kind === 'login') return 'alert-login';
+            if (/rate limit|too many requests|quota|insufficient credits|hạn mức|额度不足|请求过于频繁/i.test(message)) return 'alert-limit';
+            if (/blocked|forbidden|access denied|captcha|verify|verification|suspended|permission denied|xác minh|验证|封禁|禁止访问/i.test(message)) return 'alert-blocked';
             if (document.querySelector('textarea')) return 'alert-with-editor';
             if (window.__museReferenceAttempt || Array.from(document.querySelectorAll('input[type="file"]')).some(node => node.files.length) ||
                 alerts.some(node => node.querySelector('form,input,[role="textbox"]'))) return 'alert-in-use';
             if (/maintenance|service unavailable|overloaded|at capacity|temporarily unavailable|维护中|服务不可用/i.test(message)) return 'alert-service';
             if (/workspace (?:is )?(?:disabled|unavailable|not found)|no workspace|工作区不可用/i.test(message)) return 'alert-workspace';
             if (/starting|waking up|initializing|reconnecting|正在启动|正在连接/i.test(message)) return 'alert-starting';
-            if (/network error|connection (?:lost|failed|closed)|failed to fetch|offline|disconnected|(?:failed|unable) to connect|网络错误|连接失败|连接已断开/i.test(message)) {
-                var buttons = alerts.length === 1 ? Array.from(alerts[0].querySelectorAll('button')).filter(visible) : [];
-                var button = buttons[0];
-                if (reconnect && buttons.length === 1 && !button.form && !button.matches(':disabled,[aria-disabled="true"]') &&
-                    !button.closest('a,form') && /^(reconnect|重新连接)$/i.test((button.getAttribute('aria-label') || button.innerText).trim()) &&
-                    !/send|submit|generate|发送|生成/i.test(message)) {
-                    button.click();
-                    return 'reconnecting';
-                }
-                return 'alert-network';
+            var network = /network error|connection (?:lost|failed|closed)|failed to fetch|offline|disconnected|(?:failed|unable) to connect|网络错误|连接失败|连接已断开/i.test(message);
+            var loadError = boundary && /^(something went wrong|application error|(?:we couldn['’]t|unable to|failed to) load (?:this |the |your )?(?:page|thread|chat|workspace)|this page couldn['’]t load|đã xảy ra lỗi|không thể tải trang|出了点问题|页面加载失败)[.!]?$/i.test(heading.innerText.trim());
+            var resetPage = loadError && kind === 'retry' && location.href === url &&
+                document.querySelector('[data-hatch-shell-hydration-state="hydrated"]');
+            if (fresh && reconnect && alerts.length === 1 && (resetPage || (network && kind === 'reconnect')) &&
+                button.matches('button:not(:disabled)') && !button.form && !button.closest('a,form,[role="link"],[aria-disabled="true"]') &&
+                !button.hasAttribute('aria-labelledby') && !document.querySelector('[aria-busy="true"],progress') &&
+                !/send|sent|submit|generat|delivery|upload|attachment|image|video|payment|purchase|gửi|tạo ảnh|tải lên|发送|生成|上传/i.test(message)) {
+                button.click();
+                return 'reconnecting';
             }
-            if (/application error|client-side exception|failed to load|something went wrong/i.test(message)) return 'alert-page-error';
+            if (network) return 'alert-network';
+            if (loadError || /application error|client-side exception|failed to load|something went wrong/i.test(message)) return 'alert-page-error';
             if (!message) return 'alert-icon';
             if (alerts.some(node => node.querySelector('button,a'))) return 'alert-action';
             return 'alert-no-editor';
@@ -2964,12 +2983,15 @@ class MuseEngine:
         if stage == 'before-upload' and previous in self._RECOVERABLE_BEFORE_UPLOAD:
             return False
         detail = ''
-        if previous in ('alert-no-editor', 'alert-action', 'alert-icon'):
+        if previous in ('alert-no-editor', 'alert-action', 'alert-icon', 'alert-page-error', 'alert-network'):
             status = self.page.js("performance.getEntriesByType('navigation')[0]?.responseStatus")
             if isinstance(status, int) and 100 <= status <= 599:
                 detail = f' [page-http:{status}]'
             hydrated = self.page.js("document.querySelector('[data-hatch-shell-hydration-state]')?.getAttribute('data-hatch-shell-hydration-state')")
             detail += ' [shell:absent]' if not hydrated else ' [shell:ready]' if hydrated == 'hydrated' else ' [shell:loading]'
+            action = self.page.js(self._REFERENCE_PAGE_JS + '(' + json.dumps(self._NEW_THREAD_URL) + ',false,false,true)')
+            if isinstance(action, str) and action.startswith('[surface:'):
+                detail += ' ' + action
         raise MuseGenerationError(f'Muse editor unavailable [ref:{stage}] [state:{previous or "timeout"}]{detail}')
 
     def _restore_reference_page(self, deadline, stop_event, *, before_upload=False):
