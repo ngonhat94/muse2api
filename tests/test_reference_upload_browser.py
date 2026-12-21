@@ -356,6 +356,11 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
 
                 for state, markup in [('blocked-dialog', '<div role="dialog">Blocked</div>'),
                                       ('login', '<input type="password">'),
+                                      ('alert-login', '<div role="alert">Session expired</div>'),
+                                      ('alert-limit', '<div role="alert">Too many requests</div>'),
+                                      ('alert-network', '<div role="alert">Failed to fetch</div>'),
+                                      ('alert-no-editor', '<div role="alert">Blocked</div>'),
+                                      ('alert-with-editor', '<section><textarea></textarea><div role="alert" aria-label="Blocked"></div></section>'),
                                       ('thread-active', '<div class="hatch-chat-groupable-bubble"></div>')]:
                     page.js('document.body.innerHTML = ' + json.dumps(markup))
                     try:
@@ -365,12 +370,14 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     else:
                         raise AssertionError(f'{state} accepted')
 
-                page.js('delete window.__museReferenceAttempt; document.body.innerHTML = ""; history.replaceState(null,"","/json/version/")')
+                page.js('''delete window.__museReferenceAttempt;
+                    document.body.innerHTML = '<div role="alert">Loading</div>';
+                    history.replaceState(null,"","/json/version/")''')
                 mounted_at = clock[0] + 3
                 def delayed_editor(seconds):
                     advance(seconds)
                     if clock[0] >= mounted_at and not page.js('!!document.querySelector("textarea")'):
-                        page.js('''document.body.innerHTML = '<section><textarea></textarea><input type="file"></section>';
+                        page.js('''document.body.innerHTML = '<section><textarea></textarea><input type="file"><div role="alert"> </div><div role="alert" id="__next-route-announcer__">New thread</div></section>';
                             document.querySelector('input').onchange = event => {
                                 const image = new Image();
                                 image.src = URL.createObjectURL(event.target.files[0]);

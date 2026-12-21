@@ -2616,6 +2616,11 @@ class MuseEngine:
             return !node.closest('[hidden], [inert], [aria-hidden="true"]') &&
                 node.checkVisibility({opacityProperty:true, visibilityProperty:true});
         }
+        function activeAlert(node){
+            if (!visible(node) || node.closest('#__next-route-announcer__, next-route-announcer')) return false;
+            return !!((node.innerText ?? node.textContent).trim() || node.getAttribute('aria-label')?.trim() ||
+                node.hasAttribute('aria-labelledby') || node.querySelector('img,svg,button,a,input,[role="img"]'));
+        }
     """
 
     _START_REFERENCE_JS = "(function(){" + _PREVIEWS_JS + """
@@ -2639,7 +2644,7 @@ class MuseEngine:
             !attempt.root.closest('[inert], [aria-hidden="true"]') ||
             !(dialog.matches(marker) || dialog.querySelector(marker)) ||
             dialog.matches('[role="alertdialog"]') || dialog.querySelector('form,input,textarea,[contenteditable]') ||
-            Array.from(document.querySelectorAll('[role="alert"]')).some(visible)) return 'blocked-dialog';
+            Array.from(document.querySelectorAll('[role="alert"]')).some(activeAlert)) return 'blocked-dialog';
         var images = Array.from(dialog.querySelectorAll('img')).filter(visible);
         var fresh = previews(attempt.root).filter(img => !dialog.contains(img) && !attempt.before.has(img.src));
         var close = Array.from(dialog.querySelectorAll('button[type="button"][aria-label="Close" i]:enabled')).filter(visible);
@@ -2658,7 +2663,7 @@ class MuseEngine:
                 return !node.closest(bubble) && node.closest('form') === root.closest('form') && (!check || check(node));
             });
         }
-        if (has('[role="alert"]', visible)) return 'alert';
+        if (has('[role="alert"]', activeAlert)) return 'alert';
         if (has('[role="progressbar"], progress, [aria-busy="true"]', visible)) return 'busy';
         var attempt = window.__museReferenceAttempt;
         var fresh = previews(root).filter(img => visible(img) && (!attempt || !attempt.before.has(img.src)));
@@ -2886,7 +2891,14 @@ class MuseEngine:
         if (path !== url && path !== url + '/') return 'other-route';
         if (document.querySelector('[data-testid="hatch-composer-stop-button"], div[class*="hatch-chat-groupable-bubble"], [data-testid^="hatch-chat-attachment-presentation-"]')) return 'thread-active';
         if (Array.from(document.querySelectorAll('dialog[open], [role="alertdialog"], [role="dialog"], [aria-modal="true"]')).some(visible)) return 'blocked-dialog';
-        if (Array.from(document.querySelectorAll('[role="alert"]')).some(visible)) return 'alert';
+        var alerts = Array.from(document.querySelectorAll('[role="alert"]')).filter(activeAlert);
+        if (alerts.length) {
+            var message = alerts.map(node => node.innerText + ' ' + (node.getAttribute('aria-label') || '')).join(' ');
+            if (/sign in|log in|session expired|登录|会话已过期/i.test(message)) return 'alert-login';
+            if (/rate limit|too many requests|quota|insufficient credits|额度不足|请求过于频繁/i.test(message)) return 'alert-limit';
+            if (/network error|connection lost|failed to fetch|offline|网络错误|连接失败/i.test(message)) return 'alert-network';
+            return document.querySelector('textarea') ? 'alert-with-editor' : 'alert-no-editor';
+        }
         if (Array.from(document.querySelectorAll('[contenteditable="true"]')).some(visible)) return 'alternate-editor';
         if (!document.querySelector('textarea')) return 'missing-textarea';
         var shell = document.querySelector('[data-hatch-shell-hydration-state]');
@@ -2914,7 +2926,7 @@ class MuseEngine:
             if state == previous == 'ready':
                 return True
             previous = state
-            if state in ('login', 'blocked-dialog', 'thread-active', 'alert'):
+            if state in ('login', 'blocked-dialog', 'thread-active', 'alert-login', 'alert-limit'):
                 break
             time.sleep(0.25)
         if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
