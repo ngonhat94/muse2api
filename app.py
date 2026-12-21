@@ -4835,13 +4835,19 @@ async def test_account(aid: str, principal=Depends(auth)):
                 engine.start()
                 _maintenance_check()
                 engine.refresh(acc["cookies"], acc.get("cookies_exp"), account_id=aid)
+                workspace = engine.browser_workspace_status()
+                if workspace != 'assigned':
+                    engine._save_browser_rotation(aid, acc['cookies'])
+                    raise MuseSessionUnavailable(
+                        f'Muse chưa xác nhận workspace trong trình duyệt. [session:browser-{workspace}]')
                 synced = _sync_cookies(aid, owner_id=owner_id)
                 quota = None
                 quota_error = None
                 try:  # Session validity and quota readability are independent results.
                     _maintenance_check()
-                    quota = engine.quota(acc["cookies"],
-                                         acc.get("cookies_exp"), account_id=aid)
+                    current = store.get_account(aid, owner_id=owner_id)
+                    quota = engine.quota(current["cookies"],
+                                         current.get("cookies_exp"), account_id=aid)
                     if quota.get("found"):
                         quota["checked_at"] = int(time.time())
                         store.update_account(aid, owner_id=owner_id, quota=quota)
@@ -4886,12 +4892,16 @@ def update_cookies(aid: str, payload: dict = Body(...), principal=Depends(auth))
            if _pos(v)}
     # 补入的是「全新会话」的 cookie，有效期估算锚点必须重置到当下，
     # 否则会沿用旧会话的锚点，把剩余天数算少。
-    acc = store.update_account(aid, owner_id=_owner(principal), cookies=cookies, ok=None,
-                               note="已更新 cookie",
-                               expiry_anchor=int(time.time()),
-                               cookies_exp=exp or None)
-    if not acc:
-        raise HTTPException(404, "账号不存在")
+    owner_id = _owner(principal)
+    with ACCOUNT_POOL.cond:
+        if not store.get_account(aid, owner_id=owner_id):
+            raise HTTPException(404, "账号不存在")
+        if aid in ACCOUNT_POOL.busy_accounts:
+            raise HTTPException(409, "账号正在执行任务或检测，请稍后再试")
+        acc = store.update_account(aid, owner_id=owner_id, cookies=cookies, ok=None,
+                                   note="已更新 cookie", expiry_anchor=int(time.time()),
+                                   cookies_exp=exp)
+        engine._last_http_renew.pop(aid, None)
     return {"ok": True, "id": aid, "cookie_count": len(cookies),
             "expires_at": acc.get("expires_at")}
 

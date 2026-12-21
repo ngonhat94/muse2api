@@ -105,6 +105,25 @@ def check(root, home, observe):
             want = False if isinstance(error, app.MuseAuthError) else prior
             expect(a['ok'] is want, 'manual test misclassified account')
 
+    fresh = account()
+    aid = fresh['id']
+    app.engine._last_http_renew[aid] = 1900000000
+    app.update_cookies(aid, {'cookie_header': 'hatch_sess=replaced'})
+    expect(not fresh['cookies_exp'] and aid not in app.engine._last_http_renew, 'old session metadata retained')
+    for status in ('unavailable', 'assigned'):
+        live = {'hatch_sess': {'value': 'rotated-' + status, 'expires': 1900020000}}
+        with patch.object(app.engine, 'start'), patch.object(app.engine, 'refresh'), \
+             patch.object(app.engine, 'browser_workspace_status', return_value=status), \
+             patch.object(app.engine, 'read_cookies', return_value=live), \
+             patch.object(app.engine, 'quota', return_value={'found': False}) as quota:
+            result = asyncio.run(app.test_account(aid))
+        expect(fresh['cookies']['hatch_sess'] == 'rotated-' + status, 'probe rotation lost')
+        if status == 'unavailable':
+            expect(not json.loads(result.body)['ok'] and fresh['ok'] is None, 'false positive workspace')
+            quota.assert_not_called()
+        else:
+            expect(result['ok'] and quota.call_args.args[0] == {'hatch_sess': 'rotated-assigned'}, 'stale quota session')
+
     for body, want in [('loading workspace', 'MuseGenerationError'), ('Sign in', 'MuseAuthError')]:
         page = SimpleNamespace(js=lambda script: body if 'innerText' in script else False,
                                send=lambda *a, **k: None, close=lambda: None)

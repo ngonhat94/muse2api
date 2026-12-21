@@ -1364,7 +1364,11 @@ class MuseEngine:
                     raise MuseGenerationError('额度面板未读到有效用量；旧缓存未覆盖')
                 time.sleep(0.2)
         finally:
-            self._close_page()
+            try:
+                if account_id and self.page and self.current_acc_id == account_id:
+                    self._save_browser_rotation(account_id, cookies)
+            finally:
+                self._close_page()
 
     @staticmethod
     def _parse_quota(txt: str) -> dict:
@@ -3046,6 +3050,28 @@ class MuseEngine:
             detail += ' [retry:clicked]' if clicked else ' [retry:skipped]'
         raise MuseGenerationError(f'Muse editor unavailable [ref:{stage}] [state:{previous or "timeout"}]{detail}')
 
+    def _save_browser_rotation(self, account_id, cookies):
+        live = self.read_cookies()
+        changed = {key: item['value'] for key, item in live.items()
+                   if item.get('value') and item['value'] != cookies.get(key)}
+        if changed and live.get('hatch_sess', {}).get('value'):
+            self._report_rotated_cookies(account_id, changed, {key: live[key]['expires'] for key in changed
+                                                              if live[key].get('expires', -1) > 0})
+
+    def browser_workspace_status(self):
+        result = self.page.js("""(async () => {
+            if (location.href !== 'https://muse.ai/thread/new') return 'wrong-route';
+            try {
+                const response = await fetch('/api/session', {mode:'same-origin', cache:'no-store', redirect:'error',
+                    signal:AbortSignal.timeout(7000)});
+                if (response.status !== 200) return response.status === 401 ? '401' : 'http-error';
+                const status = (await response.json())?.status;
+                return ['assigned','unavailable','unassigned'].includes(status) ? status : 'unknown';
+            } catch { return 'fetch-error'; }
+        })()""", await_promise=True, timeout=9)
+        return result if result in ('assigned', 'unavailable', 'unassigned', '401', 'http-error',
+                                    'wrong-route', 'unknown', 'fetch-error') else 'invalid'
+
     def _reopen_reference_editor(self, account_id, proxy, cookies, expires, deadline, stop_event):
         self._close_page()
         self.page = self._open_page(proxy=proxy)
@@ -3060,18 +3086,7 @@ class MuseEngine:
                 ready = self._wait_reference_page(deadline, stop_event, 'restore', allow_probe=True)
                 if time.monotonic() + 9 >= deadline or (stop_event and stop_event.is_set()):
                     return False
-                result = self.page.js("""(async () => {
-                    if (location.href !== 'https://muse.ai/thread/new') return 'wrong-route';
-                    try {
-                        const response = await fetch('/api/session', {mode:'same-origin', cache:'no-store', redirect:'error',
-                            signal:AbortSignal.timeout(7000)});
-                        if (response.status !== 200) return response.status === 401 ? '401' : 'http-error';
-                        const status = (await response.json())?.status;
-                        return ['assigned','unavailable','unassigned'].includes(status) ? status : 'unknown';
-                    } catch { return 'fetch-error'; }
-                })()""", await_promise=True, timeout=9)
-                probe = result if result in ('assigned', 'unavailable', 'unassigned', '401', 'http-error',
-                                              'wrong-route', 'unknown', 'fetch-error') else 'invalid'
+                probe = self.browser_workspace_status()
                 if probe != 'assigned':
                     raise MuseGenerationError('Muse chưa xác nhận workspace trong trình duyệt.')
                 if not ready and self._reference_page_state(fresh=True) == 'alert-page-error':
@@ -3085,14 +3100,9 @@ class MuseEngine:
                 self._wait_reference_page(deadline, stop_event, 'restore')
             except MuseGenerationError as exc:
                 raise MuseSessionUnavailable(
-                    f'{exc} Chưa gửi yêu cầu tạo ảnh. [session:browser-{probe}]{signals.detail()}') from exc
+                    f'{exc} Chưa gửi yêu cầu tạo nội dung. [session:browser-{probe}]{signals.detail()}') from exc
             finally:
-                live = self.read_cookies()
-                changed = {key: item['value'] for key, item in live.items()
-                           if item.get('value') and item['value'] != cookies.get(key)}
-                if changed and live.get('hatch_sess', {}).get('value'):
-                    self._report_rotated_cookies(account_id, changed, {key: live[key]['expires'] for key in changed
-                                                                      if live[key].get('expires', -1) > 0})
+                self._save_browser_rotation(account_id, cookies)
         if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
             return False
         self._last_http_renew[account_id] = time.time()
@@ -3128,7 +3138,7 @@ class MuseEngine:
                 if (not exc.retryable or not cookies.get('hatch_sess') or delay is None
                         or time.monotonic() + delay + 12 >= deadline):
                     raise MuseSessionUnavailable(
-                        f'Muse chưa cấp workspace sau {attempt} lần kiểm tra. Chưa gửi yêu cầu tạo ảnh. '
+                        f'Muse chưa cấp workspace sau {attempt} lần kiểm tra. Chưa gửi yêu cầu tạo nội dung. '
                         'Hãy kiểm tra workspace trên muse.ai. [session:not-assigned]',
                         cookies, expires, exc.rotated) from exc
                 if stop_event is None:

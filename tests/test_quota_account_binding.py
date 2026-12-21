@@ -76,12 +76,16 @@ def close():
 instance.ensure_page = ensure
 instance._close_page = close
 instance._click_point = lambda x, y: None
+rotations = []
+instance.cookie_sink = lambda aid, cookies, expires: rotations.append((aid, cookies['hatch_sess']))
+instance.read_cookies = lambda: {'hatch_sess': {'value': 'rotated-' + instance.current_acc_id}}
 with patch("time.sleep"):
     qa1 = instance.quota({"fixture": "a"}, account_id="account-a")
     qb = instance.quota({"fixture": "b"}, account_id="account-b")
     qa2 = instance.quota({"fixture": "a"}, account_id="account-a")
 assert seen == ["account-a", "account-b", "account-a"]
 assert closed == ["account-a", "account-b", "account-a"]
+assert rotations == [(aid, 'rotated-' + aid) for aid in seen]
 assert instance.page is None and instance.current_acc_id is None
 assert qa1["weekly_used_pct"] == qa2["weekly_used_pct"] == 2
 assert qa1["extra_left"] == qa2["extra_left"] == "8B tokens left"
