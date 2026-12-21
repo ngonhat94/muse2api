@@ -2879,29 +2879,63 @@ class MuseEngine:
 
     _NEW_THREAD_URL = 'https://muse.ai/thread/new'
     _REFERENCE_PAGE_JS = "(function(url, fresh){" + _PREVIEWS_JS + """
-        if (location.origin + location.pathname !== url || document.readyState !== 'complete') return false;
-        if (document.querySelector('[data-testid="hatch-composer-stop-button"], div[class*="hatch-chat-groupable-bubble"], [data-testid^="hatch-chat-attachment-presentation-"]')) return false;
-        if (Array.from(document.querySelectorAll('dialog[open], [role="alert"], [role="alertdialog"], [role="dialog"], [aria-modal="true"], input[type="password"], [contenteditable="true"]')).some(visible)) return false;
-        if (!fresh) return !!window.__museReferenceAttempt && !document.querySelector('textarea');
+        if (document.readyState !== 'complete') return 'loading';
+        if (location.origin !== new URL(url).origin) return 'other-origin';
+        if (location.pathname === '/login' || Array.from(document.querySelectorAll('input[type="password"]')).some(visible)) return 'login';
+        var path = location.origin + location.pathname;
+        if (path !== url && path !== url + '/') return 'other-route';
+        if (document.querySelector('[data-testid="hatch-composer-stop-button"], div[class*="hatch-chat-groupable-bubble"], [data-testid^="hatch-chat-attachment-presentation-"]')) return 'thread-active';
+        if (Array.from(document.querySelectorAll('dialog[open], [role="alertdialog"], [role="dialog"], [aria-modal="true"]')).some(visible)) return 'blocked-dialog';
+        if (Array.from(document.querySelectorAll('[role="alert"]')).some(visible)) return 'alert';
+        if (Array.from(document.querySelectorAll('[contenteditable="true"]')).some(visible)) return 'alternate-editor';
+        if (!document.querySelector('textarea')) return 'missing-textarea';
+        var shell = document.querySelector('[data-hatch-shell-hydration-state]');
+        if (shell && shell.getAttribute('data-hatch-shell-hydration-state') !== 'hydrated') return 'hydrating';
+        if (document.body.innerText.includes('Connecting...')) return 'connecting';
         var root = __composerRoots().pop();
         var fields = Array.from(document.querySelectorAll('textarea')).filter(visible);
-        return !window.__museReferenceAttempt && !!root && fields.length === 1 &&
-            !fields[0].disabled && !fields[0].readOnly && !fields[0].value &&
-            (root.contains(fields[0]) || fields[0].form === root) &&
-            !attachmentButtons().length && !previews(root).length;
+        if (!root || fields.length !== 1 || !(root.contains(fields[0]) || fields[0].form === root)) return 'unscoped';
+        if (fields[0].disabled || fields[0].readOnly) return 'disabled';
+        if (fields[0].value || attachmentButtons().length || (fresh && previews(root).length)) return 'not-empty';
+        if (window.__museReferenceAttempt) return 'old-page';
+        return 'ready';
     })"""
 
-    def _restore_reference_page(self, deadline, stop_event):
-        def active():
-            return time.monotonic() < deadline and not (stop_event and stop_event.is_set())
+    def _reference_page_state(self, fresh=False):
+        args = json.dumps([self._NEW_THREAD_URL, fresh])
+        state = self.page.js(self._REFERENCE_PAGE_JS + '(...' + args + ')')
+        return state if isinstance(state, str) else 'loading'
 
-        check = self._REFERENCE_PAGE_JS + '(' + json.dumps(self._NEW_THREAD_URL)
-        if not active() or self.page.js(check + ', false)') is not True:
+    def _wait_reference_page(self, deadline, stop_event, stage):
+        until = min(deadline, time.monotonic() + 12.0)
+        previous = None
+        while time.monotonic() < until and not (stop_event and stop_event.is_set()):
+            state = self._reference_page_state(fresh=stage == 'restore')
+            if state == previous == 'ready':
+                return True
+            previous = state
+            if state in ('login', 'blocked-dialog', 'thread-active', 'alert'):
+                break
+            time.sleep(0.25)
+        if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
+            previous = 'stopped'
+        if stage == 'before-upload' and previous == 'missing-textarea':
+            return False
+        raise MuseGenerationError(f'Muse editor unavailable [ref:{stage}] [state:{previous or "timeout"}]')
+
+    def _restore_reference_page(self, deadline, stop_event, *, before_upload=False):
+        if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
+            return False
+        if self._reference_page_state() != 'missing-textarea':
+            return False
+        if not before_upload and self.page.js('!!window.__museReferenceAttempt') is not True:
             return False
         self.page.send('Page.navigate', {'url': self._NEW_THREAD_URL})
         remaining = min(12.0, deadline - time.monotonic())
-        return (remaining > 0 and self._wait_ws_ready(self.page, timeout=remaining) and active()
-                and self.page.js(check + ', true)') is True)
+        if remaining > 0:
+            self._wait_ws_ready(self.page, timeout=remaining)
+        self._wait_reference_page(deadline, stop_event, 'restore')
+        return True
 
     def _attach_images(self, image_data: list[str], *, recovery_deadline=None, stop_event=None) -> dict | None:
         """逐个附加参考素材（图片/视频/音频/文档），并确认全部进入输入框。
@@ -2932,13 +2966,23 @@ class MuseEngine:
         if not files:
             return None
 
-        self._clear_attachments()
-        try:
+        single_image = len(files) == 1 and files[0][2].startswith('image/')
+        if not single_image or recovery_deadline is None:
+            self._clear_attachments()
             return self._upload_reference_files(files, stop_event=stop_event)
-        except _LostReferenceComposer:
-            if recovery_deadline is None or not self._restore_reference_page(recovery_deadline, stop_event):
-                raise
+
+        if self._wait_reference_page(recovery_deadline, stop_event, 'before-upload'):
+            try:
+                return self._upload_reference_files(files, stop_event=stop_event)
+            except _LostReferenceComposer as exc:
+                if not self._restore_reference_page(recovery_deadline, stop_event):
+                    raise _LostReferenceComposer(f'{exc} [restore:skipped/{self._reference_page_state()}]') from exc
+        elif not self._restore_reference_page(recovery_deadline, stop_event, before_upload=True):
+            raise MuseGenerationError('Muse editor unavailable [ref:before-upload] [restore:skipped]')
+        try:
             return self._upload_reference_files(files, restore_until=recovery_deadline, stop_event=stop_event)
+        except _LostReferenceComposer as exc:
+            raise _LostReferenceComposer(f'{exc} [restore:retried]') from exc
 
     def _upload_reference_files(self, files, *, restore_until=None, stop_event=None):
         restored = restore_until is not None

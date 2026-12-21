@@ -333,6 +333,7 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                         shutil.rmtree(upload_info['dir'])
                         assert mode in accepted and engine._composer_unsent(), mode
                         assert len(upload_info['hashes']) == (2 if mode in ('thumbnail', 'jpeg') else 1)
+                engine._NEW_THREAD_URL = f'http://127.0.0.1:{port}/json/version'
                 original_ready = engine._wait_ws_ready
                 def mount_fresh_editor(browser, timeout):
                     for _ in range(100):
@@ -349,17 +350,22 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                             event.target.parentNode.append(image);
                             if (%s) event.target.remove();
                         }''' % json.dumps(repeated))
-                    return original_ready(browser, timeout)
+                    result = original_ready(browser, timeout)
+                    browser.js('document.querySelector("textarea").disabled = true')
+                    return result
 
-                page.js('''document.body.innerHTML = '<div role="dialog">Blocked</div>' ''')
-                try:
-                    engine._attach_images(['fixture'], recovery_deadline=clock[0] + 120)
-                except module._MissingUploadInput as exc:
-                    assert '[state:no-composer/blocked-dialog]' in str(exc), exc
-                else:
-                    raise AssertionError('blocked dialog accepted')
+                for state, markup in [('blocked-dialog', '<div role="dialog">Blocked</div>'),
+                                      ('login', '<input type="password">'),
+                                      ('thread-active', '<div class="hatch-chat-groupable-bubble"></div>')]:
+                    page.js('document.body.innerHTML = ' + json.dumps(markup))
+                    try:
+                        engine._attach_images(['fixture'], recovery_deadline=clock[0] + 120)
+                    except module.MuseGenerationError as exc:
+                        assert f'[state:{state}]' in str(exc), exc
+                    else:
+                        raise AssertionError(f'{state} accepted')
 
-                page.js('document.body.innerHTML = ""')
+                page.js('delete window.__museReferenceAttempt; document.body.innerHTML = ""; history.replaceState(null,"","/json/version/")')
                 mounted_at = clock[0] + 3
                 def delayed_editor(seconds):
                     advance(seconds)
@@ -372,11 +378,12 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                             }''')
                 with patch.object(module.time, 'sleep', delayed_editor), \
                      patch.object(engine, '_normalize_image', return_value=(png, 'image/png')):
-                    upload_info = engine._attach_images(['fixture'])
+                    upload_info = engine._attach_images(['fixture'], recovery_deadline=clock[0] + 120)
                     shutil.rmtree(upload_info['dir'])
                     assert page.js('document.querySelector("input").files.length') == 1
 
                 for missing, repeated in ((True, False), (False, False), (False, True)):
+                    page.js('delete window.__museReferenceAttempt')
                     page.js('''document.body.innerHTML = '<section><textarea></textarea><input type="file"></section>';
                         document.querySelector('input').onchange = event => {
                             const image = new Image();
@@ -386,16 +393,16 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     if missing:
                         page.js('document.body.innerHTML = ""')
                     def lose_editor(seconds):
+                        page.js('if (document.querySelector("textarea:disabled")) document.querySelector("textarea").disabled = false')
                         page.js('''if (document.querySelector('input')?.files.length && window.__museReferenceAttempt?.status === 'verified') document.querySelector('textarea')?.remove()''')
                         advance(seconds)
-                    with patch.object(engine, '_NEW_THREAD_URL', f'http://127.0.0.1:{port}/json/version'), \
-                         patch.object(engine, '_wait_ws_ready', side_effect=mount_fresh_editor) as ready, \
+                    with patch.object(engine, '_wait_ws_ready', side_effect=mount_fresh_editor) as ready, \
                          patch.object(module.time, 'sleep', lose_editor), \
                          patch.object(engine, '_normalize_image', return_value=(png, 'image/png')) as normalize:
                         try:
                             upload_info = engine._attach_images(['fixture'], recovery_deadline=clock[0] + 120)
-                        except module._LostReferenceComposer:
-                            assert repeated
+                        except module._LostReferenceComposer as exc:
+                            assert repeated and '[restore:retried]' in str(exc), exc
                         else:
                             shutil.rmtree(upload_info['dir'])
                             assert not repeated and page.js('window.__museReferenceAttempt.status') == 'verified'
