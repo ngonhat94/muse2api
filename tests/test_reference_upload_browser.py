@@ -351,13 +351,40 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                         }''' % json.dumps(repeated))
                     return original_ready(browser, timeout)
 
-                for repeated in (False, True):
+                page.js('''document.body.innerHTML = '<div role="dialog">Blocked</div>' ''')
+                try:
+                    engine._attach_images(['fixture'], recovery_deadline=clock[0] + 120)
+                except module._MissingUploadInput as exc:
+                    assert '[state:no-composer/blocked-dialog]' in str(exc), exc
+                else:
+                    raise AssertionError('blocked dialog accepted')
+
+                page.js('document.body.innerHTML = ""')
+                mounted_at = clock[0] + 3
+                def delayed_editor(seconds):
+                    advance(seconds)
+                    if clock[0] >= mounted_at and not page.js('!!document.querySelector("textarea")'):
+                        page.js('''document.body.innerHTML = '<section><textarea></textarea><input type="file"></section>';
+                            document.querySelector('input').onchange = event => {
+                                const image = new Image();
+                                image.src = URL.createObjectURL(event.target.files[0]);
+                                event.target.parentNode.append(image);
+                            }''')
+                with patch.object(module.time, 'sleep', delayed_editor), \
+                     patch.object(engine, '_normalize_image', return_value=(png, 'image/png')):
+                    upload_info = engine._attach_images(['fixture'])
+                    shutil.rmtree(upload_info['dir'])
+                    assert page.js('document.querySelector("input").files.length') == 1
+
+                for missing, repeated in ((True, False), (False, False), (False, True)):
                     page.js('''document.body.innerHTML = '<section><textarea></textarea><input type="file"></section>';
                         document.querySelector('input').onchange = event => {
                             const image = new Image();
                             image.src = URL.createObjectURL(event.target.files[0]);
                             event.target.parentNode.append(image);
                         }''')
+                    if missing:
+                        page.js('document.body.innerHTML = ""')
                     def lose_editor(seconds):
                         page.js('''if (document.querySelector('input')?.files.length && window.__museReferenceAttempt?.status === 'verified') document.querySelector('textarea')?.remove()''')
                         advance(seconds)

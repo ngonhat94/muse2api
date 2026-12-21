@@ -2782,8 +2782,35 @@ class MuseEngine:
             time.sleep(0.3)
             if self.page.js(self._ATTACHED_COUNT_JS) or self._upload_status() not in ('selected', 'no-preview'):
                 return 'paste'
-        self._set_input_files([path])
+        try:
+            self._set_input_files([path])
+        except _MissingUploadInput:
+            return 'wait'
         return 'input'
+
+    def _wait_reference_control(self, path, data, mime, image_check, deadline, stop_event):
+        until = min(deadline, time.monotonic() + 6.0)
+        retry_input = False
+        while True:
+            if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
+                raise MuseGenerationError('任务已取消或超时 [ref:input-stopped]')
+            status = self._upload_status(image_check)
+            if status == 'no-preview':
+                if retry_input:
+                    try:
+                        self._set_input_files([path], polls=1)
+                        return 'input'
+                    except _MissingUploadInput:
+                        pass
+                if self._paste_image(path, data, mime):
+                    return 'paste'
+                status = 'paste-size-limit' if len(data) > 8 * _MIB else 'no-paste-target'
+            if status not in ('busy', 'no-composer/missing-textarea', 'no-composer/hidden-textarea',
+                              'no-paste-target', 'paste-size-limit') or time.monotonic() >= until:
+                error = _LostReferenceComposer if status == 'no-composer/missing-textarea' else _MissingUploadInput
+                raise error(f'找不到上传控件，已停止生成 [ref:no-compatible-input] [state:{status}]')
+            retry_input = True
+            time.sleep(0.25)
 
     _ATTACHED_COUNT_JS = "(function(){" + _PREVIEWS_JS + """
         var count = attachmentButtons().length;
@@ -2795,13 +2822,13 @@ class MuseEngine:
         attachmentButtons().forEach(function(btn){ btn.click(); });
     })()"""
 
-    def _set_input_files(self, paths: list[str]):
+    def _set_input_files(self, paths: list[str], *, polls=9):
         """用 CDP 直接把磁盘文件交给上传控件（大视频不再经 base64 注入页面）。"""
         ext = os.path.splitext(paths[0])[1].lower()
         mime = next((kind for kind, suffix in REFERENCE_MIME_EXT.items() if suffix == ext),
                     mimetypes.guess_type(paths[0])[0] or 'application/octet-stream')
         expression = f"{self._FILE_INPUT_JS}({json.dumps(mime)}, {json.dumps(ext)})"
-        for poll in range(9):
+        for poll in range(polls):
             if poll:
                 time.sleep(0.25)
             res = self.page.send("Runtime.evaluate", {"expression": expression, "returnByValue": False})
@@ -2907,7 +2934,7 @@ class MuseEngine:
 
         self._clear_attachments()
         try:
-            return self._upload_reference_files(files)
+            return self._upload_reference_files(files, stop_event=stop_event)
         except _LostReferenceComposer:
             if recovery_deadline is None or not self._restore_reference_page(recovery_deadline, stop_event):
                 raise
@@ -2957,11 +2984,10 @@ class MuseEngine:
                         else:
                             self._set_input_files([path])
                     except _MissingUploadInput:
-                        if not image_check or self._upload_status() != 'no-preview':
+                        if not image_check:
                             raise
-                        if not self._paste_image(path, files[0][1], files[0][2]):
-                            raise
-                        retry = 'paste'
+                        retry = self._wait_reference_control(path, files[0][1], files[0][2], image_check,
+                                                             deadline, stop_event)
                 except MuseGenerationError:
                     raise
                 except Exception as e:
