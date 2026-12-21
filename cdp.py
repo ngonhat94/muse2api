@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import contextmanager
 
 import threading
 
@@ -20,6 +21,16 @@ class CDP:
         self.timeout = timeout
         self._id = 0
         self._lock = threading.Lock()
+        self._observer = None
+
+    @contextmanager
+    def observe_events(self, observer):
+        previous = self._observer
+        self._observer = observer
+        try:
+            yield
+        finally:
+            self._observer = previous
 
     def send(self, method: str, params: dict | None = None, timeout: float | None = None):
         with self._lock:
@@ -38,6 +49,11 @@ class CDP:
                     if "error" in msg:
                         raise CDPError(f"{method}: {msg['error']}")
                     return msg
+                if self._observer and 'method' in msg:
+                    try:
+                        self._observer(msg['method'], msg.get('params', {}))
+                    except Exception:
+                        continue
             raise TimeoutError(f"CDP {method} 超时")
 
     def js(self, expr: str, await_promise: bool = False, timeout: float | None = None):

@@ -31,6 +31,20 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     Engine = module.MuseEngine
+    if not args.probe_only:
+        signals = module._EditorSignals()
+        signals.observe('Network.responseReceived', {'type': 'Fetch', 'response': {
+            'url': 'https://other.invalid/private', 'status': 500}})
+        assert signals.detail() == ' [signals:none]'
+        signals.observe('Network.responseReceived', {'type': 'Fetch', 'response': {
+            'url': 'https://muse.ai/api/session?private', 'status': 401}})
+        signals.observe('Network.loadingFailed', {'type': 'Script', 'errorText': 'private'})
+        signals.observe('Network.webSocketCreated', {'requestId': 'private', 'url': 'wss://ws.muse.ai/private'})
+        signals.observe('Network.webSocketHandshakeResponseReceived', {'requestId': 'private', 'response': {'status': 403}})
+        signals.observe('Network.webSocketClosed', {'requestId': 'private'})
+        signals.observe('Runtime.exceptionThrown', {'exceptionDetails': {'exception': {
+            'className': 'private', 'description': 'ChunkLoadError: private'}}})
+        assert signals.detail() == ' [session:401] [net-script:other] [ws-http:403] [ws:closed] [js:chunk]'
     if hasattr(Engine, "_ATTACHED_COUNT_JS"):
         count_script = Engine._ATTACHED_COUNT_JS
     else:
@@ -402,16 +416,28 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                      patch.object(engine, '_upload_reference_files') as upload:
                     def keep_alert(browser, timeout):
                         wait_for_navigation(browser)
+                        browser.js('console.error(new TypeError("private-fixture"))')
                         browser.js('document.body.innerHTML = \'<div role="alert">Unavailable</div>\'')
                     engine._wait_ws_ready.side_effect = keep_alert
                     try:
                         engine._attach_images(['fixture'], recovery_deadline=clock[0] + 120)
                     except module.MuseGenerationError as exc:
                         assert '[ref:restore] [state:alert-no-editor]' in str(exc), exc
+                        assert '[retry:skipped] [phase:before-upload]' in str(exc), exc
+                        assert '[js:TypeError]' in str(exc) and 'private-fixture' not in str(exc), exc
+                        assert page._observer is None
                     else:
                         raise AssertionError('persistent alert accepted')
                     assert sum(call.args[0] in ('Page.navigate', 'Page.reload') for call in commands.call_args_list) == 1
                     commands.assert_any_call('Page.reload', {'ignoreCache': True})
+                    page.js('window.__testOldDocument = true; window.__museReferenceAttempt = {}; document.body.innerHTML = ""')
+                    try:
+                        engine._restore_reference_page(clock[0] + 120, None)
+                    except module.MuseGenerationError as exc:
+                        assert '[retry:skipped] [phase:after-upload]' in str(exc), exc
+                        assert page._observer is None
+                    else:
+                        raise AssertionError('post-upload alert accepted')
                     upload.assert_not_called()
 
                 boundary = ('<main data-hatch-shell-hydration-state="hydrated">'
@@ -435,6 +461,7 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                         engine._wait_reference_page(clock[0] + 60, None, 'restore', reconnect=True)
                     except module.MuseGenerationError as exc:
                         assert '[surface:boundary] [action:retry]' in str(exc) and 'thread' not in str(exc), exc
+                        assert '[retry:clicked]' in str(exc), exc
                     else:
                         raise AssertionError('persistent retry accepted')
                     assert page.js('window.clicks') == 1

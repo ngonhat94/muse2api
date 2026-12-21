@@ -224,6 +224,62 @@ class _LostReferenceComposer(MuseGenerationError):
     pass
 
 
+class _EditorSignals:
+    """Retain only bounded diagnostic codes for one restore."""
+
+    def __init__(self):
+        self.codes = {}
+        self.sockets = set()
+
+    def observe(self, method, params):
+        resource = {'Fetch': 'api', 'XHR': 'api', 'Document': 'document', 'Script': 'script'}.get(params.get('type'))
+        if method == 'Network.responseReceived' and resource:
+            response = params['response']
+            url = urllib.parse.urlsplit(response['url'])
+            status = response['status']
+            if url.hostname == 'muse.ai' and type(status) is int and 400 <= status <= 599:
+                self.codes['session' if url.path == '/api/session' else resource] = status
+        elif method == 'Network.loadingFailed' and resource and not params.get('canceled'):
+            reason = params.get('errorText', '').removeprefix('net::ERR_')
+            self.codes['net-' + resource] = 'cors' if params.get('corsErrorStatus') else {
+                'NAME_NOT_RESOLVED': 'dns', 'TIMED_OUT': 'timeout', 'CONNECTION_TIMED_OUT': 'timeout',
+                'CONNECTION_RESET': 'reset', 'CONNECTION_REFUSED': 'refused', 'PROXY_CONNECTION_FAILED': 'proxy',
+                'TUNNEL_CONNECTION_FAILED': 'tunnel', 'SSL_PROTOCOL_ERROR': 'tls', 'CERT_AUTHORITY_INVALID': 'tls',
+            }.get(reason, 'other')
+        elif method == 'Network.webSocketCreated':
+            host = urllib.parse.urlsplit(params['url']).hostname or ''
+            if host == 'muse.ai' or host.endswith('.muse.ai'):
+                self.sockets.add(params['requestId'])
+        elif params.get('requestId') in self.sockets:
+            if method == 'Network.webSocketHandshakeResponseReceived':
+                status = params['response']['status']
+                if type(status) is int and 100 <= status <= 599:
+                    self.codes['ws-http'] = status
+            elif method == 'Network.webSocketFrameError':
+                self.codes['ws'] = 'error'
+            elif method == 'Network.webSocketClosed':
+                self.sockets.discard(params['requestId'])
+                self.codes.setdefault('ws', 'closed')
+        elif method == 'Runtime.exceptionThrown':
+            self._record_js([params['exceptionDetails'].get('exception', {})], 'exception')
+        elif method == 'Runtime.consoleAPICalled' and params.get('type') == 'error':
+            self._record_js(params['args'], 'console')
+
+    def _record_js(self, args, fallback):
+        for arg in args:
+            if arg.get('description', '').startswith('ChunkLoadError:'):
+                self.codes['js'] = 'chunk'
+                return
+            name = arg.get('className')
+            if name in ('TypeError', 'ReferenceError', 'SyntaxError', 'DOMException', 'RangeError'):
+                self.codes['js'] = name
+                return
+        self.codes.setdefault('js', fallback)
+
+    def detail(self):
+        return ''.join(f' [{key}:{value}]' for key, value in self.codes.items()) or ' [signals:none]'
+
+
 class MuseProxyError(MuseGenerationError):
     """The account's configured proxy failed; this is not Cookie invalidation."""
 
@@ -2963,12 +3019,14 @@ class MuseEngine:
                                   'alert-action', 'alert-icon')
 
     def _wait_reference_page(self, deadline, stop_event, stage, *, reconnect=False):
+        clicked = False
         started = time.monotonic()
         until = min(deadline, started + 12.0)
         previous = None
         while time.monotonic() < until and not (stop_event and stop_event.is_set()):
             state = self._reference_page_state(fresh=stage == 'restore', reconnect=reconnect)
             if state == 'reconnecting':
+                clicked = True
                 reconnect = False
             if state in ('reconnecting', 'alert-starting'):
                 until = min(deadline, started + 45.0)
@@ -2992,6 +3050,8 @@ class MuseEngine:
             action = self.page.js(self._REFERENCE_PAGE_JS + '(' + json.dumps(self._NEW_THREAD_URL) + ',false,false,true)')
             if isinstance(action, str) and action.startswith('[surface:'):
                 detail += ' ' + action
+        if stage == 'restore':
+            detail += ' [retry:clicked]' if clicked else ' [retry:skipped]'
         raise MuseGenerationError(f'Muse editor unavailable [ref:{stage}] [state:{previous or "timeout"}]{detail}')
 
     def _restore_reference_page(self, deadline, stop_event, *, before_upload=False):
@@ -3003,14 +3063,21 @@ class MuseEngine:
             return False
         if not before_upload and self.page.js('!!window.__museReferenceAttempt') is not True:
             return False
-        if state.startswith('alert-') and self.page.js('location.href') == self._NEW_THREAD_URL:
-            self.page.send('Page.reload', {'ignoreCache': True})
-        else:
-            self.page.send('Page.navigate', {'url': self._NEW_THREAD_URL})
-        remaining = min(12.0, deadline - time.monotonic())
-        if remaining > 0:
-            self._wait_ws_ready(self.page, timeout=remaining)
-        self._wait_reference_page(deadline, stop_event, 'restore', reconnect=before_upload)
+        reload_page = state.startswith('alert-') and self.page.js('location.href') == self._NEW_THREAD_URL
+        signals = _EditorSignals()
+        with self.page.observe_events(signals.observe):
+            if reload_page:
+                self.page.send('Page.reload', {'ignoreCache': True})
+            else:
+                self.page.send('Page.navigate', {'url': self._NEW_THREAD_URL})
+            remaining = min(12.0, deadline - time.monotonic())
+            if remaining > 0:
+                self._wait_ws_ready(self.page, timeout=remaining)
+            try:
+                self._wait_reference_page(deadline, stop_event, 'restore', reconnect=before_upload)
+            except MuseGenerationError as exc:
+                phase = 'before-upload' if before_upload else 'after-upload'
+                raise MuseGenerationError(f'{exc} [phase:{phase}]{signals.detail()}') from exc
         return True
 
     def _attach_images(self, image_data: list[str], *, recovery_deadline=None, stop_event=None) -> dict | None:
