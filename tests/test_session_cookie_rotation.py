@@ -182,7 +182,7 @@ with patch('requests.get', side_effect=[pending, response({'status': 'assigned'}
     assert get.call_args.kwargs['headers']['Cookie'] == 'hatch_sess=' + NEW
     assert editor._apply_cookies.call_args.args[1]['hatch_sess'] == NEW
 
-for assigned in (True, False, None):
+for assigned in ('assigned', 'unavailable', {'error': 'private'}):
     editor = editor_fixture()
     fresh = Mock()
     fresh.observe_events.return_value = nullcontext()
@@ -195,9 +195,10 @@ for assigned in (True, False, None):
     with patch('time.sleep'):
         try:
             assert editor._restore_reference_page(time.monotonic() + 120, None, before_upload=True)
-            assert assigned is True and editor._wait_reference_page.call_count == 3
+            assert assigned == 'assigned' and editor._wait_reference_page.call_count == 3
         except engine_mod.MuseSessionUnavailable as exc:
-            assert assigned is not True and '[session:browser-unconfirmed]' in str(exc)
+            expected = 'invalid' if isinstance(assigned, dict) else 'unavailable'
+            assert assigned != 'assigned' and f'[session:browser-{expected}]' in str(exc)
             with patch.object(app.store, 'touch_keepalive') as touch, patch.object(app.engine, 'close_current_page'):
                 assert app._record_generation_failure({'id': 'acc-test'}, exc, owner_id='fixture') is exc
                 touch.assert_called_once_with('acc-test', None, str(exc), owner_id='fixture')
@@ -206,6 +207,30 @@ for assigned in (True, False, None):
     fresh.send.assert_called_once_with('Page.navigate', {'url': editor._NEW_THREAD_URL})
     assert editor.current_acc_id == 'acc-test' and editor.renew_session_http.call_count == 3
     assert editor.cookie_sink.call_args.args == ('acc-test', {'hatch_sess': 'newer'}, {})
+
+for initial, probe, final, expected in [
+        ('alert-page-error', 'assigned', 'ready', None),
+        ('alert-page-error', 'assigned', 'alert-page-error', 'assigned'),
+        ('alert-page-error', '401', 'ready', '401'),
+        ('alert-page-error', 'unavailable', 'ready', 'unavailable'),
+        ('alert-login', 'assigned', 'ready', 'not-run'),
+        ('thread-active', 'assigned', 'ready', 'not-run'),
+        ('alert-limit', 'assigned', 'ready', 'not-run')]:
+    editor = editor_fixture()
+    del editor._wait_reference_page
+    fresh = Mock()
+    fresh.observe_events.return_value = nullcontext()
+    fresh.js.side_effect = lambda script, **kwargs: probe if kwargs.get('await_promise') else editor._NEW_THREAD_URL
+    editor._open_page = Mock(return_value=fresh)
+    editor._reference_page_state.side_effect = lambda **kwargs: initial if fresh.send.call_count == 1 else final
+    with patch('time.sleep'), patch('time.monotonic', side_effect=iter(range(200))):
+        try:
+            assert editor._reopen_reference_editor('acc-test', {}, {'hatch_sess': OLD}, {}, 120, None)
+            assert expected is None
+        except engine_mod.MuseSessionUnavailable as exc:
+            assert expected and f'[session:browser-{expected}]' in str(exc), exc
+    assert sum(bool(entry.kwargs.get('await_promise')) for entry in fresh.js.call_args_list) == int(expected != 'not-run')
+    assert fresh.send.call_count == (2 if initial == 'alert-page-error' and probe == 'assigned' else 1)
 
 for payload, budget, count in [({'status': 'unavailable'}, 20, 3),
                                ({'status': 'unavailable'}, 10, 1),

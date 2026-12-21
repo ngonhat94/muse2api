@@ -3008,7 +3008,7 @@ class MuseEngine:
     _RECOVERABLE_BEFORE_UPLOAD = ('missing-textarea', 'alert-no-editor', 'alert-network', 'alert-page-error',
                                   'alert-action', 'alert-icon')
 
-    def _wait_reference_page(self, deadline, stop_event, stage, *, reconnect=False):
+    def _wait_reference_page(self, deadline, stop_event, stage, *, reconnect=False, allow_probe=False):
         clicked = False
         started = time.monotonic()
         until = min(deadline, started + 12.0)
@@ -3022,6 +3022,8 @@ class MuseEngine:
                 until = min(deadline, started + 45.0)
             if state == previous == 'ready':
                 return True
+            if allow_probe and state == previous == 'alert-page-error':
+                return False
             previous = state
             if state in ('login', 'blocked-dialog', 'thread-active', 'alert-login', 'alert-limit', 'alert-blocked'):
                 break
@@ -3051,26 +3053,39 @@ class MuseEngine:
         self.current_acc_id = account_id
         self._apply_cookies(self.page, cookies, expires)
         signals = _EditorSignals()
+        probe = 'not-run'
         with self.page.observe_events(signals.observe):
             self.page.send('Page.navigate', {'url': self._NEW_THREAD_URL})
             try:
-                self._wait_reference_page(deadline, stop_event, 'restore')
+                ready = self._wait_reference_page(deadline, stop_event, 'restore', allow_probe=True)
                 if time.monotonic() + 9 >= deadline or (stop_event and stop_event.is_set()):
                     return False
-                assigned = self.page.js("""(async () => {
-                    if (location.href !== 'https://muse.ai/thread/new') return false;
+                result = self.page.js("""(async () => {
+                    if (location.href !== 'https://muse.ai/thread/new') return 'wrong-route';
                     try {
-                        const response = await fetch('/api/session', {cache:'no-store', redirect:'error',
+                        const response = await fetch('/api/session', {mode:'same-origin', cache:'no-store', redirect:'error',
                             signal:AbortSignal.timeout(7000)});
-                        return response.status === 200 && (await response.json()).status === 'assigned';
-                    } catch { return false; }
+                        if (response.status !== 200) return response.status === 401 ? '401' : 'http-error';
+                        const status = (await response.json())?.status;
+                        return ['assigned','unavailable','unassigned'].includes(status) ? status : 'unknown';
+                    } catch { return 'fetch-error'; }
                 })()""", await_promise=True, timeout=9)
-                if assigned is not True:
+                probe = result if result in ('assigned', 'unavailable', 'unassigned', '401', 'http-error',
+                                              'wrong-route', 'unknown', 'fetch-error') else 'invalid'
+                if probe != 'assigned':
                     raise MuseGenerationError('Muse chưa xác nhận workspace trong trình duyệt.')
+                if not ready and self._reference_page_state(fresh=True) == 'alert-page-error':
+                    if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
+                        return False
+                    if self.page.js('location.href') != self._NEW_THREAD_URL:
+                        raise MuseGenerationError('Muse editor unavailable [state:other-route]')
+                    signals.codes.clear()
+                    signals.sockets.clear()
+                    self.page.send('Page.reload', {'ignoreCache': True})
                 self._wait_reference_page(deadline, stop_event, 'restore')
             except MuseGenerationError as exc:
                 raise MuseSessionUnavailable(
-                    f'{exc} Chưa gửi yêu cầu tạo ảnh. [session:browser-unconfirmed]{signals.detail()}') from exc
+                    f'{exc} Chưa gửi yêu cầu tạo ảnh. [session:browser-{probe}]{signals.detail()}') from exc
             finally:
                 live = self.read_cookies()
                 changed = {key: item['value'] for key, item in live.items()
