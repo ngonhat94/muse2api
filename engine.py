@@ -3044,6 +3044,45 @@ class MuseEngine:
             detail += ' [retry:clicked]' if clicked else ' [retry:skipped]'
         raise MuseGenerationError(f'Muse editor unavailable [ref:{stage}] [state:{previous or "timeout"}]{detail}')
 
+    def _reopen_reference_editor(self, account_id, proxy, cookies, expires, deadline, stop_event):
+        self._close_page()
+        self.page = self._open_page(proxy=proxy)
+        self._ensure_local().proxy_config = proxy
+        self.current_acc_id = account_id
+        self._apply_cookies(self.page, cookies, expires)
+        signals = _EditorSignals()
+        with self.page.observe_events(signals.observe):
+            self.page.send('Page.navigate', {'url': self._NEW_THREAD_URL})
+            try:
+                self._wait_reference_page(deadline, stop_event, 'restore')
+                if time.monotonic() + 9 >= deadline or (stop_event and stop_event.is_set()):
+                    return False
+                assigned = self.page.js("""(async () => {
+                    if (location.href !== 'https://muse.ai/thread/new') return false;
+                    try {
+                        const response = await fetch('/api/session', {cache:'no-store', redirect:'error',
+                            signal:AbortSignal.timeout(7000)});
+                        return response.status === 200 && (await response.json()).status === 'assigned';
+                    } catch { return false; }
+                })()""", await_promise=True, timeout=9)
+                if assigned is not True:
+                    raise MuseGenerationError('Muse chưa xác nhận workspace trong trình duyệt.')
+                self._wait_reference_page(deadline, stop_event, 'restore')
+            except MuseGenerationError as exc:
+                raise MuseSessionUnavailable(
+                    f'{exc} Chưa gửi yêu cầu tạo ảnh. [session:browser-unconfirmed]{signals.detail()}') from exc
+            finally:
+                live = self.read_cookies()
+                changed = {key: item['value'] for key, item in live.items()
+                           if item.get('value') and item['value'] != cookies.get(key)}
+                if changed and live.get('hatch_sess', {}).get('value'):
+                    self._report_rotated_cookies(account_id, changed, {key: live[key]['expires'] for key in changed
+                                                                      if live[key].get('expires', -1) > 0})
+        if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
+            return False
+        self._last_http_renew[account_id] = time.time()
+        return True
+
     def _renew_reference_editor(self, deadline, stop_event):
         from store import ONE_TAP_COOKIE
 
@@ -3083,6 +3122,8 @@ class MuseEngine:
                     return False
                 if not available() or self._reference_page_state(fresh=True) != 'alert-page-error':
                     return False
+                if attempt == 3 and time.monotonic() + 22 < deadline:
+                    return self._reopen_reference_editor(account_id, proxy, cookies, expires, deadline, stop_event)
         if not renewed.get('ok') or not renewed.get('cookies'):
             return False
         self._report_rotated_cookies(account_id, renewed['cookies'], renewed.get('cookies_exp'))

@@ -2184,6 +2184,10 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
 def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video",
                                owner_id: str = ADMIN_OWNER) -> Exception:
     """Book one failed attempt against its account and return the error to keep."""
+    if isinstance(exc, MuseSessionUnavailable):
+        store.touch_keepalive(cur_acc["id"], None, str(exc)[:200], owner_id=owner_id)
+        engine.close_current_page()
+        return exc
     if isinstance(exc, MuseAuthError):
         store.mark(cur_acc["id"], False, str(exc), owner_id=owner_id)
         engine.close_current_page()

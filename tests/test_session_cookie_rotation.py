@@ -182,7 +182,32 @@ with patch('requests.get', side_effect=[pending, response({'status': 'assigned'}
     assert get.call_args.kwargs['headers']['Cookie'] == 'hatch_sess=' + NEW
     assert editor._apply_cookies.call_args.args[1]['hatch_sess'] == NEW
 
-for payload, budget, count in [({'status': 'unavailable'}, 120, 4),
+for assigned in (True, False, None):
+    editor = editor_fixture()
+    fresh = Mock()
+    fresh.observe_events.return_value = nullcontext()
+    fresh.js.return_value = assigned
+    editor._open_page = Mock(return_value=fresh)
+    editor._wait_reference_page.side_effect = [engine_mod.MuseGenerationError('fixture'), True, True]
+    editor.renew_session_http.side_effect = engine_mod.MuseSessionUnavailable(
+        'pending', {'hatch_sess': NEW}, {}, True, retryable=True)
+    editor.read_cookies.side_effect = [{'hatch_sess': {'value': OLD}}, {'hatch_sess': {'value': 'newer'}}]
+    with patch('time.sleep'):
+        try:
+            assert editor._restore_reference_page(time.monotonic() + 120, None, before_upload=True)
+            assert assigned is True and editor._wait_reference_page.call_count == 3
+        except engine_mod.MuseSessionUnavailable as exc:
+            assert assigned is not True and '[session:browser-unconfirmed]' in str(exc)
+            with patch.object(app.store, 'touch_keepalive') as touch, patch.object(app.engine, 'close_current_page'):
+                assert app._record_generation_failure({'id': 'acc-test'}, exc, owner_id='fixture') is exc
+                touch.assert_called_once_with('acc-test', None, str(exc), owner_id='fixture')
+    editor._open_page.assert_called_once_with(proxy={'fixture': True})
+    editor._apply_cookies.assert_called_once_with(fresh, {'hatch_sess': NEW}, {})
+    fresh.send.assert_called_once_with('Page.navigate', {'url': editor._NEW_THREAD_URL})
+    assert editor.current_acc_id == 'acc-test' and editor.renew_session_http.call_count == 3
+    assert editor.cookie_sink.call_args.args == ('acc-test', {'hatch_sess': 'newer'}, {})
+
+for payload, budget, count in [({'status': 'unavailable'}, 20, 3),
                                ({'status': 'unavailable'}, 10, 1),
                                ({'status': 'unavailable', 'vm_resolution_issue': {'kind': 'blocked'}}, 120, 1),
                                ({'status': 'unassigned'}, 120, 1)]:
