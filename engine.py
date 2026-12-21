@@ -2891,15 +2891,20 @@ class MuseEngine:
         if (path !== url && path !== url + '/') return 'other-route';
         if (document.querySelector('[data-testid="hatch-composer-stop-button"], div[class*="hatch-chat-groupable-bubble"], [data-testid^="hatch-chat-attachment-presentation-"]')) return 'thread-active';
         if (Array.from(document.querySelectorAll('dialog[open], [role="alertdialog"], [role="dialog"], [aria-modal="true"]')).some(visible)) return 'blocked-dialog';
+        if (Array.from(document.querySelectorAll('[contenteditable="true"]')).some(visible)) return 'alternate-editor';
         var alerts = Array.from(document.querySelectorAll('[role="alert"]')).filter(activeAlert);
         if (alerts.length) {
             var message = alerts.map(node => node.innerText + ' ' + (node.getAttribute('aria-label') || '')).join(' ');
-            if (/sign in|log in|session expired|登录|会话已过期/i.test(message)) return 'alert-login';
+            if (/sign[ -]?in|log[ -]?in|session expired|登录|会话已过期/i.test(message)) return 'alert-login';
             if (/rate limit|too many requests|quota|insufficient credits|额度不足|请求过于频繁/i.test(message)) return 'alert-limit';
+            if (/blocked|forbidden|access denied|captcha|verify|verification|suspended|验证|封禁|禁止访问/i.test(message)) return 'alert-blocked';
+            if (document.querySelector('textarea')) return 'alert-with-editor';
+            if (window.__museReferenceAttempt || Array.from(document.querySelectorAll('input[type="file"]')).some(node => node.files.length) ||
+                alerts.some(node => node.querySelector('form,input,[role="textbox"]'))) return 'alert-in-use';
             if (/network error|connection lost|failed to fetch|offline|网络错误|连接失败/i.test(message)) return 'alert-network';
-            return document.querySelector('textarea') ? 'alert-with-editor' : 'alert-no-editor';
+            if (/application error|client-side exception|failed to load|something went wrong/i.test(message)) return 'alert-page-error';
+            return 'alert-no-editor';
         }
-        if (Array.from(document.querySelectorAll('[contenteditable="true"]')).some(visible)) return 'alternate-editor';
         if (!document.querySelector('textarea')) return 'missing-textarea';
         var shell = document.querySelector('[data-hatch-shell-hydration-state]');
         if (shell && shell.getAttribute('data-hatch-shell-hydration-state') !== 'hydrated') return 'hydrating';
@@ -2918,6 +2923,8 @@ class MuseEngine:
         state = self.page.js(self._REFERENCE_PAGE_JS + '(...' + args + ')')
         return state if isinstance(state, str) else 'loading'
 
+    _RECOVERABLE_BEFORE_UPLOAD = ('missing-textarea', 'alert-no-editor', 'alert-network', 'alert-page-error')
+
     def _wait_reference_page(self, deadline, stop_event, stage):
         until = min(deadline, time.monotonic() + 12.0)
         previous = None
@@ -2926,19 +2933,20 @@ class MuseEngine:
             if state == previous == 'ready':
                 return True
             previous = state
-            if state in ('login', 'blocked-dialog', 'thread-active', 'alert-login', 'alert-limit'):
+            if state in ('login', 'blocked-dialog', 'thread-active', 'alert-login', 'alert-limit', 'alert-blocked'):
                 break
             time.sleep(0.25)
         if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
             previous = 'stopped'
-        if stage == 'before-upload' and previous == 'missing-textarea':
+        if stage == 'before-upload' and previous in self._RECOVERABLE_BEFORE_UPLOAD:
             return False
         raise MuseGenerationError(f'Muse editor unavailable [ref:{stage}] [state:{previous or "timeout"}]')
 
     def _restore_reference_page(self, deadline, stop_event, *, before_upload=False):
         if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
             return False
-        if self._reference_page_state() != 'missing-textarea':
+        allowed = self._RECOVERABLE_BEFORE_UPLOAD if before_upload else ('missing-textarea',)
+        if self._reference_page_state() not in allowed:
             return False
         if not before_upload and self.page.js('!!window.__museReferenceAttempt') is not True:
             return False

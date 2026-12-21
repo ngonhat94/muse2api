@@ -335,11 +335,15 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                         assert len(upload_info['hashes']) == (2 if mode in ('thumbnail', 'jpeg') else 1)
                 engine._NEW_THREAD_URL = f'http://127.0.0.1:{port}/json/version'
                 original_ready = engine._wait_ws_ready
-                def mount_fresh_editor(browser, timeout):
+                def wait_for_navigation(browser):
                     for _ in range(100):
-                        if browser.js('!!document.body && document.readyState === "complete" && !window.__museReferenceAttempt') is True:
-                            break
+                        if browser.js('!!document.body && document.readyState === "complete" && !window.__testOldDocument') is True:
+                            return
                         time.sleep(.01)
+                    raise AssertionError('navigation did not complete')
+
+                def mount_fresh_editor(browser, timeout):
+                    wait_for_navigation(browser)
                     browser.js('''document.body.innerHTML = '<section><textarea></textarea></section>';
                         window.pastes = 0;
                         document.querySelector('textarea').onpaste = event => {
@@ -358,9 +362,9 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                                       ('login', '<input type="password">'),
                                       ('alert-login', '<div role="alert">Session expired</div>'),
                                       ('alert-limit', '<div role="alert">Too many requests</div>'),
-                                      ('alert-network', '<div role="alert">Failed to fetch</div>'),
-                                      ('alert-no-editor', '<div role="alert">Blocked</div>'),
-                                      ('alert-with-editor', '<section><textarea></textarea><div role="alert" aria-label="Blocked"></div></section>'),
+                                      ('alert-blocked', '<div role="alert">Blocked</div>'),
+                                      ('alert-blocked', '<div role="alert">Verify your identity</div>'),
+                                      ('alert-with-editor', '<section><textarea></textarea><div role="alert" aria-label="Unavailable"></div></section>'),
                                       ('thread-active', '<div class="hatch-chat-groupable-bubble"></div>')]:
                     page.js('document.body.innerHTML = ' + json.dumps(markup))
                     try:
@@ -389,16 +393,36 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     shutil.rmtree(upload_info['dir'])
                     assert page.js('document.querySelector("input").files.length') == 1
 
-                for missing, repeated in ((True, False), (False, False), (False, True)):
-                    page.js('delete window.__museReferenceAttempt')
+                page.js('document.querySelector("textarea")?.remove(); document.body.insertAdjacentHTML("beforeend", \'<div role="alert">Unavailable</div>\')')
+                assert engine._reference_page_state() == 'alert-in-use'
+                assert not engine._restore_reference_page(clock[0] + 120, None, before_upload=True)
+                page.js('window.__testOldDocument = true; delete window.__museReferenceAttempt; document.body.innerHTML = \'<div role="alert">Unavailable</div>\'')
+                with patch.object(page, 'send', wraps=page.send) as commands, \
+                     patch.object(engine, '_wait_ws_ready', return_value=False), \
+                     patch.object(engine, '_upload_reference_files') as upload:
+                    def keep_alert(browser, timeout):
+                        wait_for_navigation(browser)
+                        browser.js('document.body.innerHTML = \'<div role="alert">Unavailable</div>\'')
+                    engine._wait_ws_ready.side_effect = keep_alert
+                    try:
+                        engine._attach_images(['fixture'], recovery_deadline=clock[0] + 120)
+                    except module.MuseGenerationError as exc:
+                        assert '[ref:restore] [state:alert-no-editor]' in str(exc), exc
+                    else:
+                        raise AssertionError('persistent alert accepted')
+                    assert sum(call.args[0] == 'Page.navigate' for call in commands.call_args_list) == 1
+                    upload.assert_not_called()
+
+                for missing, repeated in (('Unavailable', False), ('Failed to fetch', False), ('', False), (None, False), (None, True)):
+                    page.js('window.__testOldDocument = true; delete window.__museReferenceAttempt')
                     page.js('''document.body.innerHTML = '<section><textarea></textarea><input type="file"></section>';
                         document.querySelector('input').onchange = event => {
                             const image = new Image();
                             image.src = URL.createObjectURL(event.target.files[0]);
                             event.target.parentNode.append(image);
                         }''')
-                    if missing:
-                        page.js('document.body.innerHTML = ""')
+                    if missing is not None:
+                        page.js('document.body.innerHTML = ' + json.dumps(f'<div role="alert">{missing}</div>'))
                     def lose_editor(seconds):
                         page.js('if (document.querySelector("textarea:disabled")) document.querySelector("textarea").disabled = false')
                         page.js('''if (document.querySelector('input')?.files.length && window.__museReferenceAttempt?.status === 'verified') document.querySelector('textarea')?.remove()''')
