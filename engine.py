@@ -2607,7 +2607,9 @@ class MuseEngine:
         function previews(root){
             if (!root) return [];
             return Array.from(root.querySelectorAll('img[src^="blob:"], img[src^="data:image/"]')).filter(function(img){
-                return !img.closest(bubble) && img.closest('form') === root.closest('form');
+                var navigation = img.closest('nav, [role="navigation"]');
+                return (!navigation || navigation.contains(root) || navigation.querySelector('textarea')) &&
+                    !img.closest(bubble) && img.closest('form') === root.closest('form');
             });
         }
         function visible(node){
@@ -2740,10 +2742,12 @@ class MuseEngine:
         return status if status in ('no-composer', 'alert', 'busy', 'preview', 'selected', 'no-preview',
                                     'multiple', 'verified', 'mismatch', 'unreadable') else 'unknown'
 
-    _PASTE_IMAGE_JS = "(function(encoded, mime, filename){" + _UPLOAD_CONTROLS_JS + """
+    _PASTE_IMAGE_JS = "(function(encoded, mime, filename){" + _PREVIEWS_JS + """
         var root = __composerRoots()[0];
         var attempt = window.__museReferenceAttempt;
-        if (!root || !attempt || attachmentButtons().length) return false;
+        if (!root || !attempt) return false;
+        if (attachmentButtons().length || previews(__composerRoots().pop()).some(img =>
+            visible(img) && !attempt.before.has(img.src))) return 'pending';
         var target = Array.from(root.querySelectorAll('textarea')).find(function(node){
             return node.getClientRects().length && !node.disabled && !node.readOnly &&
                 node.closest('form') === root.closest('form') && !node.closest(bubble) &&
@@ -2770,6 +2774,8 @@ class MuseEngine:
         if status not in ('selected', 'no-preview'):
             return 'wait'
         pasted = self._paste_image(path, data, mime)
+        if pasted == 'pending':
+            return 'wait'
         if pasted is True:
             return 'paste'
         if pasted == 'dispatched':
@@ -2820,13 +2826,11 @@ class MuseEngine:
                        {"files": paths, "objectId": object_id}, timeout=60)
 
     def _confirm_single_image(self, image_check, hashes, deadline, retry, *, restored=False):
-        if not restored:
-            deadline += 3.0
         previous = None
         while True:
             status = self._upload_status(image_check)
             count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
-            if count > 1 or status in ('multiple', 'alert', 'mismatch'):
+            if count > 1 or status in ('alert', 'mismatch'):
                 break
             current = None
             if count == 1 and status == 'verified':
@@ -2934,8 +2938,10 @@ class MuseEngine:
             # Wait for each file to mount before feeding the next one so rapid consecutive
             # DOM.setFileInputFiles calls do not overwrite React's in-flight upload state.
             deadline = time.monotonic() + max(30.0, 15.0 * len(file_paths))
+            confirm_until = deadline + 3.0
             if restored:
                 deadline = min(deadline, restore_until)
+                confirm_until = min(confirm_until, restore_until)
                 if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
                     raise MuseGenerationError('任务已取消或超时 [ref:restore-stopped]')
             attached_count = 0
@@ -2962,21 +2968,35 @@ class MuseEngine:
                     raise MuseGenerationError("附加参考素材失败，已停止生成") from e
                 retry_at = time.monotonic() + (0.3 if retry == 'paste' else 8.0)
                 status = None
-                while time.monotonic() < deadline:
+                can_retry = retry is None
+                while True:
                     attached_count = int(self.page.js(self._ATTACHED_COUNT_JS) or 0)
-                    if attached_count >= expected:
-                        if image_check and self._upload_status() == 'busy':
+                    expired = time.monotonic() >= deadline
+                    if image_check:
+                        status = self._upload_status(image_check)
+                        if status == 'verified' or (attached_count >= expected and status != 'busy'):
+                            break
+                        if status not in ('selected', 'no-preview'):
+                            can_retry = False
+                            retry = retry or 'wait'
+                        if expired and time.monotonic() < confirm_until and (
+                                status in ('multiple', 'busy', 'preview', 'unreadable') or status.startswith('no-composer/')):
                             time.sleep(0.3)
                             continue
+                    elif attached_count >= expected:
                         break
-                    if time.monotonic() >= retry_at and (image_check or retry is None):
+                    if expired:
+                        status = status or self._upload_status()
+                        reason, _, detail = status.partition('/')
+                        state = f' [state:{status}]' if detail else ''
+                        error = _LostReferenceComposer if status == 'no-composer/missing-textarea' else MuseGenerationError
+                        raise error(
+                            f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成 [ref:{reason}/{retry or 'none'}]{state}")
+                    if can_retry and time.monotonic() >= retry_at:
+                        can_retry = False
                         try:
                             if image_check:
-                                status = self._upload_status(image_check)
-                                if status == 'verified':
-                                    break
-                                if retry in (None, 'wait'):
-                                    retry = self._retry_single_image(path, files[0][1], files[0][2], status)
+                                retry = self._retry_single_image(path, files[0][1], files[0][2], status)
                             else:
                                 self._set_input_files([path])
                                 retry = 'input'
@@ -2985,15 +3005,10 @@ class MuseEngine:
                         except Exception as e:
                             raise MuseGenerationError("附加参考素材失败，已停止生成") from e
                     time.sleep(0.3)
-                else:
-                    detail = f' [state:{status}]' if status and status.startswith('no-composer/') else ''
-                    error = _LostReferenceComposer if status == 'no-composer/missing-textarea' else MuseGenerationError
-                    raise error(
-                        f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成 [ref:{self._upload_status()}/{retry or 'none'}]{detail}")
                 if expected < len(file_paths):
                     time.sleep(0.25)
             if image_check:
-                self._confirm_single_image(image_check, hashes, deadline, retry, restored=restored)
+                self._confirm_single_image(image_check, hashes, confirm_until, retry, restored=restored)
             else:
                 time.sleep(0.5)
             if not image_check and len(file_paths) == 1:

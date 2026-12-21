@@ -200,6 +200,35 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     assert page.js('window.pastes') == 2
                 else:
                     raise AssertionError('unconfirmed paste accepted')
+                for settles in (True, False):
+                    page.js('''document.body.innerHTML = '<main><nav></nav><section><textarea></textarea></section></main>';
+                        window.pastes = 0;
+                        window.editor = document.querySelector('textarea');
+                        editor.onpaste = event => {
+                            event.preventDefault();
+                            window.pastes++;
+                            const image = new Image();
+                            image.src = URL.createObjectURL(event.clipboardData.files[0]);
+                            editor.parentNode.append(image, image.cloneNode());
+                            document.querySelector('nav').append(image.cloneNode());
+                            editor.remove();
+                        }''')
+                    started = clock[0]
+                    def settle_paste(seconds):
+                        advance(seconds)
+                        if clock[0] >= started + 30:
+                            page.js("if (!editor.isConnected) document.querySelector('section').prepend(editor)")
+                        if settles and clock[0] >= started + 31:
+                            page.js("document.querySelector('section img + img')?.remove()")
+                    with patch.object(module.time, 'sleep', settle_paste):
+                        try:
+                            upload_info = engine._attach_images(['fixture'])
+                        except module.MuseGenerationError as exc:
+                            assert not settles and '[ref:multiple/paste]' in str(exc) and 'no-composer' not in str(exc), exc
+                        else:
+                            shutil.rmtree(upload_info['dir'])
+                            assert settles and engine._upload_status() == 'verified'
+                    assert page.js('window.pastes') == 1
                 for transition in ('replace', 'lost', 'wrong', 'viewer', 'dialog', 'unrelated', 'hidden', 'late'):
                     page.js('''document.body.innerHTML = `<section><textarea></textarea><input type="file"></section>`;
                         window.uploads = 0;
