@@ -220,6 +220,9 @@ class MuseGenerationError(RuntimeError):
 class _MissingUploadInput(MuseGenerationError):
     pass
 
+class _LostReferenceComposer(MuseGenerationError):
+    pass
+
 
 class MuseProxyError(MuseGenerationError):
     """The account's configured proxy failed; this is not Cookie invalidation."""
@@ -2816,8 +2819,9 @@ class MuseEngine:
         self.page.send("DOM.setFileInputFiles",
                        {"files": paths, "objectId": object_id}, timeout=60)
 
-    def _confirm_single_image(self, image_check, hashes, deadline, retry):
-        deadline += 3.0
+    def _confirm_single_image(self, image_check, hashes, deadline, retry, *, restored=False):
+        if not restored:
+            deadline += 3.0
         previous = None
         while True:
             status = self._upload_status(image_check)
@@ -2830,7 +2834,7 @@ class MuseEngine:
                 if isinstance(digest, str) and len(digest) == 64:
                     hashes.add(digest)
                     current = digest
-            elif count == 1 and status in ('selected', 'no-preview', 'unknown'):
+            elif not restored and count == 1 and status in ('selected', 'no-preview', 'unknown'):
                 current = 'button'
             if current and current == previous:
                 return
@@ -2838,10 +2842,37 @@ class MuseEngine:
                 break
             previous = current
             time.sleep(0.5 if current else 0.3)
-        raise MuseGenerationError(
+        error = _LostReferenceComposer if status == 'no-composer/missing-textarea' else MuseGenerationError
+        raise error(
             f"参考素材上传未确认（{count}/1），已停止生成 [ref:unstable/{retry or 'none'}] [state:{status}]")
 
-    def _attach_images(self, image_data: list[str]) -> dict | None:
+    _NEW_THREAD_URL = 'https://muse.ai/thread/new'
+    _REFERENCE_PAGE_JS = "(function(url, fresh){" + _PREVIEWS_JS + """
+        if (location.origin + location.pathname !== url || document.readyState !== 'complete') return false;
+        if (document.querySelector('[data-testid="hatch-composer-stop-button"], div[class*="hatch-chat-groupable-bubble"], [data-testid^="hatch-chat-attachment-presentation-"]')) return false;
+        if (Array.from(document.querySelectorAll('dialog[open], [role="alert"], [role="alertdialog"], [role="dialog"], [aria-modal="true"], input[type="password"], [contenteditable="true"]')).some(visible)) return false;
+        if (!fresh) return !!window.__museReferenceAttempt && !document.querySelector('textarea');
+        var root = __composerRoots().pop();
+        var fields = Array.from(document.querySelectorAll('textarea')).filter(visible);
+        return !window.__museReferenceAttempt && !!root && fields.length === 1 &&
+            !fields[0].disabled && !fields[0].readOnly && !fields[0].value &&
+            (root.contains(fields[0]) || fields[0].form === root) &&
+            !attachmentButtons().length && !previews(root).length;
+    })"""
+
+    def _restore_reference_page(self, deadline, stop_event):
+        def active():
+            return time.monotonic() < deadline and not (stop_event and stop_event.is_set())
+
+        check = self._REFERENCE_PAGE_JS + '(' + json.dumps(self._NEW_THREAD_URL)
+        if not active() or self.page.js(check + ', false)') is not True:
+            return False
+        self.page.send('Page.navigate', {'url': self._NEW_THREAD_URL})
+        remaining = min(12.0, deadline - time.monotonic())
+        return (remaining > 0 and self._wait_ws_ready(self.page, timeout=remaining) and active()
+                and self.page.js(check + ', true)') is True)
+
+    def _attach_images(self, image_data: list[str], *, recovery_deadline=None, stop_event=None) -> dict | None:
         """逐个附加参考素材（图片/视频/音频/文档），并确认全部进入输入框。
 
         返回 {"dir": 临时目录, "hashes": 素材 sha256 集合}；调用方在生成结束后
@@ -2871,6 +2902,15 @@ class MuseEngine:
             return None
 
         self._clear_attachments()
+        try:
+            return self._upload_reference_files(files)
+        except _LostReferenceComposer:
+            if recovery_deadline is None or not self._restore_reference_page(recovery_deadline, stop_event):
+                raise
+            return self._upload_reference_files(files, restore_until=recovery_deadline, stop_event=stop_event)
+
+    def _upload_reference_files(self, files, *, restore_until=None, stop_event=None):
+        restored = restore_until is not None
         # Snap Chromium cannot read the host's /tmp; profile_dir is shared with it.
         os.makedirs(self.cfg.profile_dir, exist_ok=True)
         upload_dir = tempfile.mkdtemp(prefix="muse2api-refs-", dir=self.cfg.profile_dir)
@@ -2894,6 +2934,10 @@ class MuseEngine:
             # Wait for each file to mount before feeding the next one so rapid consecutive
             # DOM.setFileInputFiles calls do not overwrite React's in-flight upload state.
             deadline = time.monotonic() + max(30.0, 15.0 * len(file_paths))
+            if restored:
+                deadline = min(deadline, restore_until)
+                if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
+                    raise MuseGenerationError('任务已取消或超时 [ref:restore-stopped]')
             attached_count = 0
             if len(files) == 1 and files[0][2].startswith('image/'):
                 image_check = (len(files[0][1]), next(iter(hashes)))
@@ -2902,7 +2946,10 @@ class MuseEngine:
                 retry = None
                 try:
                     try:
-                        self._set_input_files([path])
+                        if restored and self._paste_image(path, files[0][1], files[0][2]):
+                            retry = 'paste'
+                        else:
+                            self._set_input_files([path])
                     except _MissingUploadInput:
                         if not image_check or self._upload_status() != 'no-preview':
                             raise
@@ -2940,12 +2987,13 @@ class MuseEngine:
                     time.sleep(0.3)
                 else:
                     detail = f' [state:{status}]' if status and status.startswith('no-composer/') else ''
-                    raise MuseGenerationError(
+                    error = _LostReferenceComposer if status == 'no-composer/missing-textarea' else MuseGenerationError
+                    raise error(
                         f"参考素材上传未确认（{attached_count}/{len(file_paths)}），已停止生成 [ref:{self._upload_status()}/{retry or 'none'}]{detail}")
                 if expected < len(file_paths):
                     time.sleep(0.25)
             if image_check:
-                self._confirm_single_image(image_check, hashes, deadline, retry)
+                self._confirm_single_image(image_check, hashes, deadline, retry, restored=restored)
             else:
                 time.sleep(0.5)
             if not image_check and len(file_paths) == 1:
@@ -2979,7 +3027,7 @@ class MuseEngine:
         self.reset_thread(for_chat=False)
         self._scroll_bottom()
         refs = list(reference_images or ([] if not reference_image else [reference_image]))
-        upload = self._attach_images(refs) if refs else None
+        upload = self._attach_images(refs, recovery_deadline=deadline, stop_event=stop_event) if refs else None
         if not refs:
             self._clear_attachments()
         try:

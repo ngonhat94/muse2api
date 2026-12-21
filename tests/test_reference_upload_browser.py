@@ -134,7 +134,7 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
             def advance(seconds):
                 clock[0] += seconds
                 time.sleep(.005)
-            with patch.object(module, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=advance)):
+            with patch.object(module, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time, sleep=advance)):
                 upload_info = engine._attach_images(['fixture'])
                 shutil.rmtree(upload_info['dir'])
                 assert page.js('window.received') == 1 and page.js(count_script) == 1
@@ -304,6 +304,52 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                         shutil.rmtree(upload_info['dir'])
                         assert mode in accepted and engine._composer_unsent(), mode
                         assert len(upload_info['hashes']) == (2 if mode in ('thumbnail', 'jpeg') else 1)
+                original_ready = engine._wait_ws_ready
+                def mount_fresh_editor(browser, timeout):
+                    for _ in range(100):
+                        if browser.js('!!document.body && document.readyState === "complete" && !window.__museReferenceAttempt') is True:
+                            break
+                        time.sleep(.01)
+                    browser.js('''document.body.innerHTML = '<section><textarea></textarea></section>';
+                        window.pastes = 0;
+                        document.querySelector('textarea').onpaste = event => {
+                            event.preventDefault();
+                            window.pastes++;
+                            const image = new Image();
+                            image.src = URL.createObjectURL(event.clipboardData.files[0]);
+                            event.target.parentNode.append(image);
+                            if (%s) event.target.remove();
+                        }''' % json.dumps(repeated))
+                    return original_ready(browser, timeout)
+
+                for repeated in (False, True):
+                    page.js('''document.body.innerHTML = '<section><textarea></textarea><input type="file"></section>';
+                        document.querySelector('input').onchange = event => {
+                            const image = new Image();
+                            image.src = URL.createObjectURL(event.target.files[0]);
+                            event.target.parentNode.append(image);
+                        }''')
+                    def lose_editor(seconds):
+                        page.js('''if (document.querySelector('input')?.files.length && window.__museReferenceAttempt?.status === 'verified') document.querySelector('textarea')?.remove()''')
+                        advance(seconds)
+                    with patch.object(engine, '_NEW_THREAD_URL', f'http://127.0.0.1:{port}/json/version'), \
+                         patch.object(engine, '_wait_ws_ready', side_effect=mount_fresh_editor) as ready, \
+                         patch.object(module.time, 'sleep', lose_editor), \
+                         patch.object(engine, '_normalize_image', return_value=(png, 'image/png')) as normalize:
+                        try:
+                            upload_info = engine._attach_images(['fixture'], recovery_deadline=clock[0] + 120)
+                        except module._LostReferenceComposer:
+                            assert repeated
+                        else:
+                            shutil.rmtree(upload_info['dir'])
+                            assert not repeated and page.js('window.__museReferenceAttempt.status') == 'verified'
+                        assert ready.call_count == normalize.call_count == page.js('window.pastes') == 1
+                        if repeated:
+                            assert not engine._restore_reference_page(clock[0], None)
+                            assert not engine._restore_reference_page(clock[0] + 120, SimpleNamespace(is_set=lambda: True))
+                            page.js('document.body.insertAdjacentHTML("beforeend", \'<div role="alert">Blocked</div>\')')
+                            assert not engine._restore_reference_page(clock[0] + 120, None)
+                            assert ready.call_count == 1
                 assert not list(Path(home).glob('muse2api-refs-*'))
             print("PASS: old/new layouts, history exclusion, correct input and actual file bytes", flush=True)
     finally:
