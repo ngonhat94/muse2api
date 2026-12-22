@@ -1539,7 +1539,7 @@ class MuseEngine:
         "b.click();return 'clicked';})(%s)"
     )
 
-    def _send(self, prompt: str, *, deadline=None, stop_event=None):
+    def _fill_chat_input(self, prompt: str, deadline):
         # 1. 确保 textarea 滚动到视口中央并获得真实焦点
         try:
             self.page.js("""(function(){
@@ -1584,6 +1584,12 @@ class MuseEngine:
         if not val_len and len(prompt) < 500:
             self.page.send("Input.insertText", {"text": prompt})
             self.page.js(_SETTER_JS % json.dumps(prompt))
+
+    def _send(self, prompt: str, *, deadline=None, stop_event=None, prompt_only=False):
+        if prompt_only:
+            self._wait_reference_page(deadline, stop_event, 'send', prompt=prompt)
+        else:
+            self._fill_chat_input(prompt, deadline)
 
         # An uncertain CDP click may already have submitted upstream. Never
         # retry the click or fall back to Enter for durable admissions.
@@ -2952,7 +2958,7 @@ class MuseEngine:
             f"参考素材上传未确认（{count}/1），已停止生成 [ref:unstable/{retry or 'none'}] [state:{status}]")
 
     _NEW_THREAD_URL = 'https://muse.ai/thread/new'
-    _REFERENCE_PAGE_JS = "(function(url, fresh, reconnect, inspectAction){" + _PREVIEWS_JS + """
+    _REFERENCE_PAGE_JS = "(function(url, fresh, reconnect, inspectAction, prompt){" + _PREVIEWS_JS + """
         if (document.readyState !== 'complete') return 'loading';
         if (location.origin !== new URL(url).origin) return 'other-origin';
         if (location.pathname === '/login' || Array.from(document.querySelectorAll('input[type="password"]')).some(visible)) return 'login';
@@ -3028,12 +3034,28 @@ class MuseEngine:
         if (fields[0].disabled || fields[0].readOnly) return 'disabled';
         if (fields[0].value || attachmentButtons().length || (fresh && previews(root).length)) return 'not-empty';
         if (window.__museReferenceAttempt) return 'old-page';
+        if (typeof prompt === 'string') {
+            const editor = fields[0];
+            if (editor.matches(':disabled') || editor.getAttribute('aria-disabled') === 'true') return 'disabled';
+            if (document.activeElement !== editor) {
+                editor.scrollIntoView({block:'center', inline:'nearest'});
+                editor.focus();
+                return 'focusing';
+            }
+            const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+            setter.call(editor, prompt);
+            editor.dispatchEvent(new Event('input', {bubbles:true}));
+            editor.dispatchEvent(new Event('change', {bubbles:true}));
+            return 'written';
+        }
         return 'ready';
     })"""
 
-    def _reference_page_state(self, fresh=False, *, reconnect=False):
-        args = json.dumps([self._NEW_THREAD_URL, fresh, reconnect])
+    def _reference_page_state(self, fresh=False, *, reconnect=False, prompt=None):
+        args = json.dumps([self._NEW_THREAD_URL, fresh, reconnect, False, prompt])
         state = self.page.js(self._REFERENCE_PAGE_JS + '(...' + args + ')')
+        if prompt is not None and not isinstance(state, str):
+            raise MuseGenerationError('Muse editor unavailable [ref:send] [state:write-unconfirmed]')
         return state if isinstance(state, str) else 'loading'
 
     _RECOVERABLE_BEFORE_UPLOAD = ('missing-textarea', 'alert-no-editor', 'alert-network', 'alert-page-error',
@@ -3043,19 +3065,19 @@ class MuseEngine:
         action = self.page.js(self._REFERENCE_PAGE_JS + '(' + json.dumps(self._NEW_THREAD_URL) + ',false,false,true)')
         return ' ' + action if isinstance(action, str) and action.startswith('[surface:') else ''
 
-    def _wait_reference_page(self, deadline, stop_event, stage, *, reconnect=False, allow_probe=False):
+    def _wait_reference_page(self, deadline, stop_event, stage, *, reconnect=False, allow_probe=False, prompt=None):
         clicked = False
         started = time.monotonic()
         until = min(deadline, started + 12.0)
         previous = None
         while time.monotonic() < until and not (stop_event and stop_event.is_set()):
-            state = self._reference_page_state(fresh=stage == 'restore', reconnect=reconnect)
+            state = self._reference_page_state(fresh=stage == 'restore', reconnect=reconnect, prompt=prompt)
             if state == 'reconnecting':
                 clicked = True
                 reconnect = False
             if state in ('reconnecting', 'alert-starting'):
                 until = min(deadline, started + 45.0)
-            if state == previous == 'ready':
+            if state == 'written' or (prompt is None and state == previous == 'ready'):
                 return True
             if allow_probe and state == previous == 'alert-page-error':
                 return False
@@ -3443,6 +3465,8 @@ class MuseEngine:
             raise MuseGenerationError("任务准备超时，已停止发送")
         send_options = {"deadline": deadline, "stop_event": stop_event} if getattr(
             self._ensure_local(), "no_resubmit", False) else {}
+        if send_options and expect in ('image', 'video') and not upload_hashes:
+            send_options['prompt_only'] = True
         if self._send(prompt, **send_options) not in ("clicked", "enter-sent"):
             raise MuseDeliveryUncertain("提示词发送未确认，已停止生成")
         hard_deadline = deadline + (1.5 * max(0, deadline - time.monotonic()) if adaptive_wait else 0)
