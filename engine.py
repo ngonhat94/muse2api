@@ -217,6 +217,9 @@ class MuseAuthError(RuntimeError):
 class MuseGenerationError(RuntimeError):
     pass
 
+class MuseDeliveryUncertain(MuseGenerationError):
+    """The prompt may already be running. Do not retry on another account."""
+
 class _MissingUploadInput(MuseGenerationError):
     pass
 
@@ -1595,7 +1598,7 @@ class MuseEngine:
                 if status == 'clicked':
                     return status
                 if status not in ('no-button', 'disabled', 'prompt-mismatch'):
-                    raise MuseGenerationError("Delivery uncertain; automatic resubmission disabled [send:click]")
+                    raise MuseDeliveryUncertain("Delivery uncertain; automatic resubmission disabled [send:click]")
                 time.sleep(0.2)
             raise MuseGenerationError(f"Composer not ready; message not sent [send:{status}]")
         # 等待发送按钮就绪并点击
@@ -1676,10 +1679,15 @@ class MuseEngine:
 
     def _wait_attachment(self, baseline_src: str, timeout: int, expect: str,
                          on_progress=None, base_agent_cnt: int = 0,
-                         base_att_cnt: int = 0, stop_event=None, baseline_sources=None) -> dict | None:
+                         base_att_cnt: int = 0, stop_event=None, baseline_sources=None,
+                         hard_deadline=None, diagnostics=None) -> dict | None:
         baseline_sources = set(baseline_sources or ()) | {baseline_src}
-        deadline = time.time() + timeout
-        t_start = time.time()
+        t_start = time.monotonic()
+        soft_deadline = t_start + timeout
+        hard_deadline = soft_deadline if hard_deadline is None else hard_deadline
+        deadline = min(hard_deadline, soft_deadline)
+        if diagnostics is None:
+            diagnostics = {}
         stable_src, stable_n = "", 0
         last_txt, txt_stable = "", 0
         refusal_last, refusal_stable = "", 0
@@ -1688,15 +1696,16 @@ class MuseEngine:
         previous_state = None
         last_activity = t_start
         progress_sent = 0
-        resent = False
         viewer_retry_at = 0.0
         option_clicks = 0
         option_txt, option_stable = "", 0
         option_retry_at = 0.0
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 raise MuseGenerationError("客户端已断开连接，终止生成任务")
-            time.sleep(0.6)
+            time.sleep(min(0.6, max(0, deadline - time.monotonic())))
+            if stop_event is not None and stop_event.is_set():
+                raise MuseGenerationError("客户端已断开连接，终止生成任务")
             self._scroll_bottom()
             atts = self.attachments()
             # 严格按期望类型挑选附件，绝不接受跨模态兜底（如将视频请求降级为图片封面）
@@ -1707,6 +1716,8 @@ class MuseEngine:
                 src = a.get("src") or ""
                 v_src = a.get("vSrc") or ""
                 if expect == "video":
+                    if not (v_src or src) or (v_src or src) in baseline_sources:
+                        continue
                     # tid 含 "video" 不足以命中：muse 会先把 data-testid 标成
                     # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
                     # primary = v || img 会退回封面 img，src/w/h 全是静帧。
@@ -1720,6 +1731,8 @@ class MuseEngine:
                         or bool(a.get("videoWrapper"))
                     )
                 else:
+                    if not src or src in baseline_sources:
+                        continue
                     is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
                 if is_match:
                     matching_atts.append(a)
@@ -1748,16 +1761,20 @@ class MuseEngine:
                         return att
                 elif (expect == "video" and not check_src and att.get("videoWrapper")
                       and src and src not in baseline_sources
-                      and time.time() >= viewer_retry_at):
+                      and time.monotonic() >= viewer_retry_at):
                     # 聊天里只有封面：点开查看器取真正的 <video> 源，绝不拿封面冒充成品。
-                    viewer_retry_at = time.time() + 20.0
-                    resolved = self._open_video_viewer(src)
+                    viewer_retry_at = time.monotonic() + 20.0
+                    remaining = hard_deadline - time.monotonic()
+                    resolved = self._open_video_viewer(src, timeout=min(25, remaining)) if remaining > 0 else None
+                    if resolved and resolved['src'] in baseline_sources:
+                        self._close_viewer()
+                        resolved = None
                     if resolved:
                         found = dict(att)
                         found.update({"vSrc": resolved["src"], "w": resolved["w"],
                                       "h": resolved["h"], "viewer": True})
                         return found
-            elapsed = time.time() - t_start
+            elapsed = time.monotonic() - t_start
             cur_cnt = base_agent_cnt
             cur_txt = ""
             has_stop = False
@@ -1767,11 +1784,17 @@ class MuseEngine:
                     var bs=[].slice.call(document.querySelectorAll('div[class*="hatch-chat-groupable-bubble"]'))
                         .filter(function(b){return /hatch-agent-bubble-bg/.test(b.className||'');});
                     var lastTxt = bs.length ? (bs[bs.length-1].innerText||'').trim() : '';
-                    var hasStop = !!(document.querySelector('[data-testid="hatch-composer-stop-button"]')
-                        || document.querySelector('button[aria-label*="Stop" i]')
-                        || document.querySelector('button[aria-label*="停止"]'));
+                    var hasStop = Array.from(document.querySelectorAll(
+                        '[data-testid="hatch-composer-stop-button"], button[aria-label*="Stop" i], button[aria-label*="停止"]'
+                    )).some(node => node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden');
                     var tail = document.body ? (document.body.innerText||'').slice(-1200) : '';
-                    return JSON.stringify({cnt: bs.length, txt: lastTxt, stop: hasStop, tail: tail,
+                    var kind = """ + json.dumps(expect) + """;
+                    var pending = window.__museBaseline && Array.from(document.querySelectorAll(
+                        '[data-testid^="hatch-chat-attachment-presentation-' + kind + '"]'
+                    )).some(node => !window.__museBaseline.has(node) && node.getClientRects().length &&
+                        !node.closest('form, [class*=chat-user-bubble], [class*="group/msg"]') &&
+                        !node.querySelector(kind === 'video' ? 'video[src], source[src]' : 'img[src]'));
+                    return JSON.stringify({cnt: bs.length, txt: lastTxt, stop: hasStop, pending: pending, tail: tail,
                         path: location.pathname || '', href: location.href || ''});
                 })()""")
                 st = json.loads(st_raw) if st_raw else {}
@@ -1781,11 +1804,17 @@ class MuseEngine:
             cur_cnt = int(st.get("cnt") or 0)
             cur_txt = st.get("txt") or ""
             has_stop = bool(st.get("stop"))
+            pending = bool(st.get('pending') or att)
+            if cur_cnt > base_agent_cnt:
+                diagnostics['delivery'] = 'agent'
+            diagnostics['media'] = 'pending' if pending else 'busy' if has_stop else 'idle'
+            if pending or has_stop:
+                deadline = min(hard_deadline, max(deadline, time.monotonic() + 8.0))
             path = st.get("path") or ""
             seen_stop = seen_stop or has_stop
             state = (cur_cnt, cur_txt, len(atts), has_stop, path)
             if previous_state is None or state != previous_state:
-                last_activity = time.time()
+                last_activity = time.monotonic()
                 previous_state = state
 
             if on_progress:
@@ -1799,25 +1828,13 @@ class MuseEngine:
                     except Exception:
                         pass
 
-            # COOL AI 2026-11-08：发出 25 秒后模型毫无回复、输入框里还留着附件 / 文字 = 这条消息没发出去。
-            # 补点一次发送；60 秒仍没发出就报错，交给外层换号重试（以前要干等到总超时 10 分钟）。
-            if (elapsed > 25.0 and cur_cnt == base_agent_cnt
-                    and not getattr(self._ensure_local(), "no_resubmit", False)):
-                unsent = self._composer_unsent()
-                if unsent and not resent:
-                    resent = True
-                    log.warning("提示词发出 %.0f 秒后仍在输入框（%s），补点一次发送", elapsed, unsent)
-                    self._click_send()
-                elif unsent and elapsed > 60.0:
-                    raise MuseGenerationError("提示词没有发出去（%s 仍在输入框里），终止等待并换号重试" % unsent)
-
             if re.search(r"额度不足|积分不足|out of credits|达到上限|token limit", tail, re.I):
                 raise MuseQuotaExhaustedError("账号额度不足")
             # A Stop button is also shown for messages never acknowledged by the gateway.
             if elapsed > 30.0 and cur_cnt == base_agent_cnt and re.search(
                     r"Still sending|Delivery not confirmed|正在发送|未确认送达", tail, re.I):
-                raise MuseGenerationError(
-                    "提示词未成功送达后端（Still sending / Delivery not confirmed），终止等待并重试")
+                raise MuseDeliveryUncertain(
+                    "提示词未成功送达确认（Still sending / Delivery not confirmed）[delivery:unconfirmed]")
 
             # 新版 muse 在会话没有 MuseGate 视频连接时，助手会只回一段文字并给出选项
             # （「等 Muse 通道可用再生成…」/「仅本次改用内置通道生成…」），不点就永远等不到附件。
@@ -1829,8 +1846,8 @@ class MuseEngine:
                     option_stable += 1
                 else:
                     option_txt, option_stable = cur_txt, 0
-                if option_stable >= 3 and time.time() >= option_retry_at:
-                    option_retry_at = time.time() + 3.0
+                if option_stable >= 3 and time.monotonic() >= option_retry_at:
+                    option_retry_at = time.monotonic() + 3.0
                     clicked = self._click_builtin_option()
                     if clicked:
                         option_clicks += 1
@@ -1870,7 +1887,7 @@ class MuseEngine:
 
                 # Media-status text can precede a real attachment; do not fail on it.
                 is_media_report = self._media_status_pending(cur_txt)
-                if not is_media_report:
+                if not is_media_report and not pending:
                     if cur_txt == last_txt:
                         txt_stable += 1
                     else:
@@ -1896,8 +1913,8 @@ class MuseEngine:
             if (expect == "video" and seen_stop and not has_stop
                     and path.rstrip("/").endswith("/thread/new")
                     and cur_cnt <= base_agent_cnt and len(atts) <= base_att_cnt
-                    and elapsed >= 180.0 and time.time() - last_activity >= 90.0):
-                raise MuseGenerationError(
+                    and not pending and elapsed >= 180.0 and time.monotonic() - last_activity >= 90.0):
+                raise MuseDeliveryUncertain(
                     "Muse 未建立视频任务线程，页面在提交结束后持续无响应（已提前停止等待）")
         return None
 
@@ -1952,9 +1969,9 @@ class MuseEngine:
             log.warning("视频附件只有封面，没能打开查看器（%s）", opened)
             return None
         best, stable = None, 0
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            time.sleep(0.5)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(min(0.5, max(0, deadline - time.monotonic())))
             try:
                 raw = self.page.js(self._VIEWER_VIDEO_JS % json.dumps(stale))
                 cur = json.loads(raw) if raw else None
@@ -3383,8 +3400,7 @@ class MuseEngine:
                  timeout: int = 240, expires: dict | None = None, account_id: str | None = None,
                  on_progress=None, reference_image: str | None = None,
                  reference_images: list[str] | None = None,
-                 stop_event=None, no_resubmit=False) -> dict:
-        self._ensure_local().no_resubmit = no_resubmit
+                 stop_event=None, no_resubmit=False, adaptive_wait=False) -> dict:
         deadline = time.monotonic() + timeout
         self.ensure_page(cookies, expires, account_id=account_id)
         self.reset_thread(for_chat=False)
@@ -3393,16 +3409,26 @@ class MuseEngine:
         upload = self._attach_images(refs, recovery_deadline=deadline, stop_event=stop_event) if refs else None
         if not refs:
             self._clear_attachments()
+        local = self._ensure_local()
+        previous = getattr(local, 'no_resubmit', False)
+        local.no_resubmit = no_resubmit or expect in ('image', 'video')
+        signals = _EditorSignals()
         try:
-            return self._generate_attached(prompt, expect, deadline, on_progress,
-                                           stop_event, (upload or {}).get("hashes") or set())
+            with self.page.observe_events(signals.observe):
+                self.page.js('''window.__museBaseline = new WeakSet(document.querySelectorAll(
+                    '[data-testid^="hatch-chat-attachment-presentation-"]')); true''')
+                return self._generate_attached(prompt, expect, deadline, on_progress,
+                                               stop_event, (upload or {}).get("hashes") or set(),
+                                               adaptive_wait=adaptive_wait)
+        except MuseDeliveryUncertain as exc:
+            raise MuseDeliveryUncertain(f'{exc}{signals.detail()}') from exc
         finally:
-            self._ensure_local().no_resubmit = False
+            local.no_resubmit = previous
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
     def _generate_attached(self, prompt: str, expect: str, deadline: float,
-                           on_progress, stop_event, upload_hashes: set) -> dict:
+                           on_progress, stop_event, upload_hashes: set, adaptive_wait=False) -> dict:
         atts_before = self.attachments()
         baseline_sources = {a.get(k) for a in atts_before for k in ("src", "vSrc", "iSrc") if a.get(k)}
         base = atts_before[-1] if atts_before else {}
@@ -3413,20 +3439,25 @@ class MuseEngine:
         send_options = {"deadline": deadline, "stop_event": stop_event} if getattr(
             self._ensure_local(), "no_resubmit", False) else {}
         if self._send(prompt, **send_options) not in ("clicked", "enter-sent"):
-            raise MuseGenerationError("提示词发送未确认，已停止生成")
+            raise MuseDeliveryUncertain("提示词发送未确认，已停止生成")
+        hard_deadline = deadline + (1.5 * max(0, deadline - time.monotonic()) if adaptive_wait else 0)
+        diagnostics = {'delivery': 'unconfirmed', 'media': 'unknown'}
         os.makedirs(self.cfg.media_dir, exist_ok=True)
         # 页面若把刚上传的素材渲染成"结果"，按哈希识别出来并继续等待真正的成品
-        while time.monotonic() < deadline:
+        while time.monotonic() < hard_deadline:
             if stop_event is not None and stop_event.is_set():
                 raise MuseGenerationError("任务已取消")
             att = self._wait_attachment(
-                baseline_src, max(0, deadline - time.monotonic()), expect, on_progress=on_progress,
+                baseline_src, max(0.6, deadline - time.monotonic()), expect, on_progress=on_progress,
                 base_agent_cnt=base_agent_cnt, base_att_cnt=len(atts_before),
-                stop_event=stop_event, baseline_sources=baseline_sources
+                stop_event=stop_event, baseline_sources=baseline_sources,
+                hard_deadline=hard_deadline, diagnostics=diagnostics
             )
             if not att:
-                self._debug_dump("no-attachment")
-                raise MuseGenerationError("等待生成超时，未出现新的生成结果")
+                wait = 'extended' if adaptive_wait and time.monotonic() > deadline + 0.5 else 'standard'
+                raise MuseDeliveryUncertain(
+                    f"等待生成超时，未出现新的生成结果 [delivery:{diagnostics['delivery']}]"
+                    f" [media:{diagnostics['media']}] [wait:{wait}]")
 
             try:
                 data = mime = url = None
@@ -3449,7 +3480,7 @@ class MuseEngine:
                     self._debug_dump("extract-fail")
 
                 if data and hashlib.sha256(data).hexdigest() in upload_hashes:
-                    log.warning("命中的附件是本次上传的参考素材，忽略并继续等待: %s", selected_src[:80])
+                    log.warning("命中的附件是本次上传的参考素材，忽略并继续等待")
                     baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
                     time.sleep(0.1)
                     continue
@@ -3507,7 +3538,7 @@ class MuseEngine:
                 # 免得残留对话框里的旧视频被下一个任务当成结果。
                 if att.get("viewer"):
                     self._close_viewer()
-        raise MuseGenerationError("页面只返回了本次上传的参考素材，未出现新的生成结果")
+        raise MuseDeliveryUncertain("等待生成超时，未出现新的生成结果 [media:no-result]")
 
     @staticmethod
     def _pick_ext(mime: str, url: str, expect: str) -> str:

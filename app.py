@@ -56,7 +56,7 @@ from config import CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
-                    MuseModelRefusalError, RefImageSafetyError, reference_kind)
+                    MuseDeliveryUncertain, MuseModelRefusalError, RefImageSafetyError, reference_kind)
 from engine import MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
 import shutil
 from store import (
@@ -1886,9 +1886,11 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
                     on_acquired=None, on_account=None, on_queue=None, on_error=None,
-                    owner_id: str = ADMIN_OWNER, job=None, authority_version=None) -> tuple[dict, str | None]:
+                    owner_id: str = ADMIN_OWNER, job=None, authority_version=None,
+                    adaptive_wait=False) -> tuple[dict, str | None]:
     owned = job is None
     job = job or OutstandingJob(owner_id, authority_version)
+    job.adaptive_wait = adaptive_wait
     try:
         job.check()
         return _run_generation_reserved(prompt, kind, timeout, account_id, on_progress,
@@ -2137,6 +2139,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     raise MuseGenerationError("生成准备超时（不含排队时间），尚未发送本次提示词")
                 refs = list(reference_images or [])
                 engine_kwargs = {}
+                if getattr(job, 'adaptive_wait', False):
+                    engine_kwargs['adaptive_wait'] = True
                 if getattr(job, "idempotent", False):
                     engine_kwargs["no_resubmit"] = True
                 if len(refs) == 1 and not reference_image:
@@ -2169,6 +2173,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     _note_overload()
                 last_exc = _record_generation_failure(cur_acc, exc, kind=kind, owner_id=owner_id)
             _generation_callback(on_error, str(last_exc))
+            if isinstance(last_exc, MuseDeliveryUncertain):
+                raise last_exc
         # A retry that only ran out of time says less than the outage that caused it.
         if first_busy is not None and not isinstance(last_exc, (MuseServiceBusyError, MuseModelRefusalError,
                                                                  MuseAuthError)):
@@ -2219,6 +2225,8 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
                 store.mark(cur_acc["id"], True, f"过载期间任务超时: {str(exc)[:180]}", owner_id=owner_id)
         else:
             store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:200]}", owner_id=owner_id)
+        if isinstance(exc, MuseDeliveryUncertain):
+            return exc
         try:
             engine.reset_thread()
         except Exception:
@@ -2594,6 +2602,7 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
         try:
             res, acc_id = _run_generation(
                 prompt, "image", req.timeout or CFG.image_timeout,
+                adaptive_wait=req.timeout is None,
                 reference_images=reference_images,
                 on_progress=lambda p: store.update_task(tid, owner_id=owner_id, progress=p),
                 on_acquired=_on_acquired, owner_id=owner_id, job=job,
@@ -2671,6 +2680,7 @@ async def images_generations(req: ImageRequest, principal=Depends(auth)):
     try:
         res, _acc = await _await_generation(
             prompt, "image", timeout, reference_images=ref_images,
+            adaptive_wait=req.timeout is None,
             owner_id=owner_id, authority_version=(principal or {}).get("key_version"))
     except MuseAuthError as exc:
         raise HTTPException(401, str(exc)) from exc
@@ -2772,6 +2782,7 @@ async def images_edits(request: Request, principal=Depends(auth)):
     try:
         res, _acc = await _await_generation(
             full_prompt, "image", gen_timeout,
+            adaptive_wait=timeout is None,
             reference_images=ref_image_data, owner_id=_owner(principal),
             authority_version=(principal or {}).get("key_version"))
     except MuseAuthError as exc:
@@ -2821,6 +2832,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
             def prog_cb(p):
                 store.update_task(task["id"], owner_id=owner_id, progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
+                                          adaptive_wait=req.timeout is None,
                                           reference_images=ref_images, on_acquired=_on_acquired,
                                           owner_id=owner_id, job=job, on_account=timing.account,
                                           on_queue=timing.queued, on_error=timing.error)
