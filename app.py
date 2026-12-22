@@ -57,7 +57,7 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     MAX_REFERENCE_IMAGES, MAX_REFERENCE_TOTAL_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseDeliveryUncertain, MuseModelRefusalError, RefImageSafetyError, reference_kind)
-from engine import MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable
+from engine import MuseProxyError, MuseQuotaExhaustedError, MuseServiceBusyError, MuseSessionUnavailable, RENEW_REQUIRED
 import shutil
 from store import (
     ADMIN_OWNER,
@@ -705,7 +705,8 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False,
         int(acc.get("last_keepalive") or 0),
         int(engine._last_http_renew.get(acc_id, 0)),
     )
-    if (not force and acc.get("ok") is True and (now - last_sync) < 600
+    if (not force and engine._last_http_renew.get(acc_id) != RENEW_REQUIRED
+            and acc.get("ok") is True and (now - last_sync) < 600
             and not needs_one_tap_renewal(acc["cookies"], acc.get("cookies_exp"), now)):
         engine._last_http_renew[acc_id] = last_sync
         return acc

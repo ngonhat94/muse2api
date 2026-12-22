@@ -27,6 +27,8 @@ with tempfile.TemporaryDirectory(dir=os.environ.get('MUSE2API_TEST_TMP', tempfil
   if target.endswith(('test_session_health.py', 'test_account_proxy.py',
                       'test_session_cookie_rotation.py', 'test_onetap_renewal.py')):
    methods = ('start','generate','chat_stream','refresh','quota')
+  if target.endswith('test_session_cookie_rotation.py'):
+   methods = ('start','chat_stream','refresh','quota','_open_page','_send')
   for name in methods:
    stack.enter_context(patch.object(engine.MuseEngine,name,deny))
   import requests

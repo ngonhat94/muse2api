@@ -234,6 +234,9 @@ class _EditorSignals:
         self.codes = {}
         self.sockets = set()
 
+    def workspace_denied(self):
+        return self.codes.get('session') == 401 or self.codes.get('scope') == 'hatch'
+
     def observe(self, method, params):
         resource = {'Fetch': 'api', 'XHR': 'api', 'Document': 'document', 'Script': 'script'}.get(params.get('type'))
         if method == 'Network.responseReceived' and resource:
@@ -247,7 +250,8 @@ class _EditorSignals:
                 if key == 'api' and status == 401:
                     scope = next((name for name in ('hatch', 'auth', 'api') if url.path.startswith(
                         '/api/' if name == 'api' else f'/api/{name}/')), 'other')
-                    self.codes.setdefault('scope', scope)
+                    if scope == 'hatch' or 'scope' not in self.codes:
+                        self.codes['scope'] = scope
         elif method == 'Network.loadingFailed' and resource and not params.get('canceled'):
             reason = params.get('errorText', '').removeprefix('net::ERR_')
             self.codes['net-' + resource] = 'cors' if params.get('corsErrorStatus') else {
@@ -396,6 +400,9 @@ def _open_public_ref_image(url: str, authority_check=None):
             exc.close()
             url = urllib.parse.urljoin(url, location)
     raise urllib.error.URLError("参考图重定向次数过多")
+
+
+RENEW_REQUIRED = -1
 
 
 class MuseEngine:
@@ -3159,17 +3166,40 @@ class MuseEngine:
         self._last_http_renew[account_id] = time.time()
         return True
 
-    def _renew_reference_editor(self, deadline, stop_event):
+    def _check_media_workspace(self, account_id, cookies, deadline, stop_event, signals):
+        for attempt in range(2):
+            if (self.current_acc_id != account_id or time.monotonic() + 9 >= deadline
+                    or (stop_event and stop_event.is_set()) or self._reference_page_state(fresh=True) != 'ready'):
+                raise MuseGenerationError('Muse chưa sẵn sàng. Chưa gửi yêu cầu. [ref:preflight]')
+            with self.page.observe_events(signals.observe):
+                status = self.browser_workspace_status()
+                if self.current_acc_id != account_id:
+                    raise MuseGenerationError('Muse account changed. [ref:preflight]')
+                self._save_browser_rotation(account_id, cookies)
+            if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
+                raise MuseGenerationError('Đã dừng trước khi gửi. [ref:preflight]')
+            if status == 'assigned' and not signals.workspace_denied():
+                return
+            if (attempt or status not in ('401', 'unavailable', 'unassigned', 'assigned')
+                    or time.monotonic() + 21 >= deadline
+                    or not self._renew_reference_editor(deadline, stop_event, expected_state='ready')):
+                raise MuseSessionUnavailable(
+                    f'Muse chưa xác nhận workspace. Chưa gửi yêu cầu. [ref:preflight] '
+                    f'[session:browser-{status}]{signals.detail()}')
+            signals = _EditorSignals()
+
+    def _renew_reference_editor(self, deadline, stop_event, *, expected_state='alert-page-error'):
         from store import ONE_TAP_COOKIE
 
         account_id = self.current_acc_id
 
         def available():
-            return time.monotonic() < deadline and not (stop_event and stop_event.is_set())
+            return (self.current_acc_id == account_id and time.monotonic() < deadline
+                    and not (stop_event and stop_event.is_set()))
 
         if not account_id or not available() or urllib.parse.urlsplit(self.cfg.site_url).hostname != 'muse.ai':
             return False
-        if self._reference_page_state(fresh=True) != 'alert-page-error':
+        if self._reference_page_state(fresh=True) != expected_state:
             return False
         live = self.read_cookies()
         cookies = {name: item['value'] for name, item in live.items() if item.get('value')}
@@ -3196,7 +3226,7 @@ class MuseEngine:
                     time.sleep(delay)
                 elif stop_event.wait(delay):
                     return False
-                if not available() or self._reference_page_state(fresh=True) != 'alert-page-error':
+                if not available() or self._reference_page_state(fresh=True) != expected_state:
                     return False
                 if attempt == 3 and time.monotonic() + 22 < deadline:
                     return self._reopen_reference_editor(account_id, proxy, cookies, expires, deadline, stop_event)
@@ -3204,7 +3234,7 @@ class MuseEngine:
             return False
         self._report_rotated_cookies(account_id, renewed['cookies'], renewed.get('cookies_exp'))
         self._last_http_renew[account_id] = time.time()
-        if not available() or self._reference_page_state(fresh=True) != 'alert-page-error':
+        if not available() or self._reference_page_state(fresh=True) != expected_state:
             return False
         self._apply_cookies(self.page, renewed['cookies'], renewed.get('cookies_exp'))
         signals = _EditorSignals()
@@ -3216,7 +3246,12 @@ class MuseEngine:
             try:
                 self._wait_reference_page(deadline, stop_event, 'restore')
             except MuseGenerationError as exc:
-                raise MuseGenerationError(f'{exc} [phase:before-upload] [renew:assigned]{signals.detail()}') from exc
+                phase = 'preflight' if expected_state == 'ready' else 'before-upload'
+                raise MuseGenerationError(f'{exc} [phase:{phase}] [renew:assigned]{signals.detail()}') from exc
+            if expected_state == 'ready' and signals.workspace_denied():
+                self._save_browser_rotation(account_id, renewed['cookies'])
+                raise MuseSessionUnavailable('Muse trả 401 sau khi tải lại. Chưa gửi yêu cầu.'
+                                             f' [ref:preflight]{signals.detail()}')
         return True
 
     def _restore_reference_page(self, deadline, stop_event, *, before_upload=False):
@@ -3427,15 +3462,23 @@ class MuseEngine:
                  stop_event=None, no_resubmit=False, adaptive_wait=False) -> dict:
         deadline = time.monotonic() + timeout
         self.ensure_page(cookies, expires, account_id=account_id)
-        self.reset_thread(for_chat=False)
-        self._scroll_bottom()
         refs = list(reference_images or ([] if not reference_image else [reference_image]))
-        upload = self._attach_images(refs, recovery_deadline=deadline, stop_event=stop_event) if refs else None
-        if not refs:
-            self._clear_attachments()
-            if expect in ('image', 'video') and not self._wait_reference_page(deadline, stop_event, 'before-send'):
+        preparation = _EditorSignals()
+        with self.page.observe_events(preparation.observe):
+            self.reset_thread(for_chat=False)
+            self._scroll_bottom()
+            if not refs:
+                self._clear_attachments()
+            check_workspace = not refs and expect in ('image', 'video')
+            ready = not check_workspace or self._wait_reference_page(deadline, stop_event, 'before-send')
+        if check_workspace:
+            if not ready:
                 if not self._restore_reference_page(deadline, stop_event, before_upload=True):
                     raise MuseGenerationError('Muse editor unavailable [ref:before-send] [restore:skipped]')
+                preparation = _EditorSignals()
+            if account_id:
+                self._check_media_workspace(account_id, cookies, deadline, stop_event, preparation)
+        upload = self._attach_images(refs, recovery_deadline=deadline, stop_event=stop_event) if refs else None
         local = self._ensure_local()
         previous = getattr(local, 'no_resubmit', False)
         local.no_resubmit = no_resubmit or expect in ('image', 'video')
@@ -3448,6 +3491,15 @@ class MuseEngine:
                                                stop_event, (upload or {}).get("hashes") or set(),
                                                adaptive_wait=adaptive_wait)
         except MuseDeliveryUncertain as exc:
+            if account_id and self.current_acc_id == account_id and signals.workspace_denied():
+                self._last_http_renew[account_id] = RENEW_REQUIRED
+                try:
+                    self._save_browser_rotation(account_id, cookies)
+                except Exception:
+                    log.warning('Browser cookie sync unavailable after uncertain delivery')
+                raise MuseDeliveryUncertain(
+                    f'{exc}{signals.detail()} Muse trả 401 trong lúc gửi hoặc chờ. '
+                    'Không tự gửi lại; hãy kiểm tra lịch sử Muse trước khi thử lại.') from exc
             raise MuseDeliveryUncertain(f'{exc}{signals.detail()}') from exc
         finally:
             local.no_resubmit = previous
