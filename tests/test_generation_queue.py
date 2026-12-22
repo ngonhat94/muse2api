@@ -71,6 +71,15 @@ class GenerationQueueTests(unittest.TestCase):
                 app._run_generation('x','video',600)
         self.assertEqual(calls,[1]);self.assertFalse(app.GEN_LOCK.locked());self.assertFalse(app.ACCOUNT_POOL.busy_accounts)
 
+    def test_uncertain_delivery_does_not_switch_accounts(self):
+        with patch.object(app.engine, 'generate', side_effect=app.MuseDeliveryUncertain('unknown')) as generate:
+            with self.assertRaises(app.MuseDeliveryUncertain):
+                app._run_generation('x', 'image', 60, adaptive_wait=True)
+        generate.assert_called_once()
+        self.assertTrue(generate.call_args.kwargs['adaptive_wait'])
+        app.engine.reset_thread.assert_not_called()
+        self.assertFalse(app.ACCOUNT_POOL.busy_accounts)
+
     def test_queue_failure_never_generates(self):
         with patch.object(app.GEN_LOCK,'acquire',return_value=False),patch.object(app.engine,'generate') as generate:
             with self.assertRaisesRegex(app.MuseGenerationError,'排队时限'):app._run_generation('x','video',1)

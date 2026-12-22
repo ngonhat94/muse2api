@@ -33,7 +33,7 @@ for name, connecting, hydrated, disabled, expected in (
 with tempfile.TemporaryDirectory() as profile:
     engine = engine_module.MuseEngine(SimpleNamespace(profile_dir=profile, login_wait=2))
     clock = [0.0]
-    engine_module.time = SimpleNamespace(time=lambda: clock[0], sleep=lambda n: clock.__setitem__(0, clock[0] + n))
+    engine_module.time = SimpleNamespace(time=lambda: clock[0], monotonic=lambda: clock[0], sleep=lambda n: clock.__setitem__(0, clock[0] + n))
     engine.page = SimpleNamespace(js=lambda _: json.dumps({
         "cnt": 0, "txt": "", "stop": True, "tail": "Still sending"}))
     engine.attachments = lambda: []
@@ -64,11 +64,12 @@ class FakeClock:
         self.now = 0.0
     def time(self):
         return self.now
+    monotonic = time
     def sleep(self, seconds):
         self.now += seconds
 
 
-def wait_case(states, timeout=600, expect="video"):
+def wait_case(states, timeout=600, expect="video", hard_deadline=None, ready_at=None, cancel_at=None):
     clock = FakeClock()
     calls = {"n": 0}
     def js(_script):
@@ -84,10 +85,24 @@ def wait_case(states, timeout=600, expect="video"):
     page = SimpleNamespace(js=js)
     e = engine_module.MuseEngine(SimpleNamespace(profile_dir=tempfile.gettempdir()))
     e.page = page
-    e.attachments = lambda: []
+    e.attachments = lambda: ([{'src': 'result', 'w': 10, 'h': 10}, {'src': 'old', 'w': 10, 'h': 10}]
+                             if ready_at and clock.now >= ready_at else [])
     e._scroll_bottom = lambda: None
     with patch.object(engine_module, "time", clock):
-        return e._wait_attachment("", timeout, expect)
+        stop = SimpleNamespace(is_set=lambda: cancel_at is not None and clock.now >= cancel_at)
+        return e._wait_attachment('old', timeout, expect, hard_deadline=hard_deadline, stop_event=stop)
+
+for state in ({'stop': True}, {'pending': True, 'cnt': 1, 'txt': 'rendering'}):
+    assert wait_case([state], 10, 'image', 25, 21)['src'] == 'result'
+    assert wait_case([state], 10, 'image', 25, 26) is None
+    assert wait_case([state], 10, 'image', None, 11) is None
+assert wait_case([{}], 10, 'image', 25, 11) is None
+try:
+    wait_case([{'stop': True}], 10, 'image', 25, 21, 14)
+except engine_module.MuseGenerationError as exc:
+    assert '断开' in str(exc)
+else:
+    raise AssertionError('cancel ignored during extended wait')
 
 
 refusal = "视频没生成成功：你这个账号所在的国家/地区目前不支持视频生成，这是持续限制。"

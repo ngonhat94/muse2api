@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix='muse-media-test-', dir=Path.home(), ign
   calls=[0]
   def attachment_sequence():
    calls[0]+=1
-   return [stale] if calls[0]==1 else [new]
+   return [stale] if calls[0]==1 else [new,stale]
   engine.attachments=attachment_sequence
   kw={'baseline_sources':{'old-a','old-b'}} if 'baseline_sources' in inspect.signature(engine._wait_attachment).parameters else {}
   selected=engine._wait_attachment('old-b',5,'image',base_att_cnt=2,**kw)
@@ -76,6 +76,25 @@ with tempfile.TemporaryDirectory(prefix='muse-media-test-', dir=Path.home(), ign
    assert result['fallback_video_rejected']
    assert result['tid_video_cover_rejected']
    assert not global_click and rejected and multi_reference_uploaded==2 and outside_remove_ignored==1
+   cfg.media_dir=tmp
+   engine.ensure_page=lambda *args,**kwargs:None
+   engine.reset_thread=lambda **kwargs:None
+   engine._clear_attachments=lambda:None
+   engine.attachments=module.MuseEngine.attachments.__get__(engine)
+   node='<div data-testid="hatch-chat-attachment-presentation-image">Loading</div>'
+   for fresh in (False,True):
+    page.js('document.body.innerHTML='+json.dumps(node))
+    def send(prompt,**kwargs):
+     html='<form>'+node+'</form>'+(node if fresh else '')
+     page.js('document.body.insertAdjacentHTML("beforeend",'+json.dumps(html)+')')
+     return 'clicked'
+    engine._send=send
+    try:
+     engine.generate({},'synthetic','image',timeout=1,adaptive_wait=True)
+    except module.MuseDeliveryUncertain as exc:
+     assert ('[media:pending] [wait:extended]' if fresh else '[media:idle] [wait:standard]') in str(exc),str(exc)
+    else:
+     raise AssertionError('empty placeholder returned as result')
    print('PASS: input preview excluded; exact selected bytes; all old sources ignored; video retained; crossmodal fallback rejected; tid-video cover rejected; scoped download; multi-reference upload; upload failure closed')
  finally:
   engine.stop()

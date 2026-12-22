@@ -46,7 +46,7 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
     clock = SimpleNamespace(now=0.0)
     def sleep(seconds):
         clock.now += seconds
-    scope["time"] = SimpleNamespace(time=lambda: clock.now, sleep=sleep)
+    scope["time"] = SimpleNamespace(time=lambda: clock.now, monotonic=lambda: clock.now, sleep=sleep)
     waiter = scope["Waiter"]()
     def state(_script):
         current = later_text[1] if later_text and clock.now >= later_text[0] else text
@@ -67,7 +67,7 @@ def scenario(source, text, ready_at=25, timeout=90, later_text=None, stop_until=
     # 2026-12-13 起聊天里视频只画封面：查看器给出真源才算命中；助手只回文字并给出
     # 通道选项时由 _click_builtin_option 兜底（这里用桩记录调用次数）。
     option_calls = []
-    waiter._open_video_viewer = lambda poster: viewer
+    waiter._open_video_viewer = lambda poster, timeout=25: viewer
     def click_option():
         option_calls.append(clock.now)
         return option_click
