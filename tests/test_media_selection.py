@@ -80,6 +80,7 @@ with tempfile.TemporaryDirectory(prefix='muse-media-test-', dir=Path.home(), ign
    engine.ensure_page=lambda *args,**kwargs:None
    engine.reset_thread=lambda **kwargs:None
    engine._clear_attachments=lambda:None
+   engine._wait_reference_page=lambda *args:True
    engine.attachments=module.MuseEngine.attachments.__get__(engine)
    node='<div data-testid="hatch-chat-attachment-presentation-image">Loading</div>'
    for fresh in (False,True):

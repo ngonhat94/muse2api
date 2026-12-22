@@ -412,6 +412,31 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                                 image.src = URL.createObjectURL(event.target.files[0]);
                                 event.target.parentNode.append(image);
                             }''')
+                with patch.object(engine, 'ensure_page'), patch.object(engine, 'reset_thread'), \
+                     patch.object(engine, '_generate_attached', return_value={'ok': True}) as submit:
+                    with patch.object(module.time, 'sleep', delayed_editor):
+                        assert engine.generate({}, 'synthetic', timeout=30) == {'ok': True}
+                    assert clock[0] >= mounted_at and engine._reference_page_state() == 'ready'
+                    submit.assert_called_once()
+                    page.js('document.body.innerHTML = \'<input type="password">\'')
+                    try:
+                        engine.generate({}, 'synthetic', timeout=30)
+                    except module.MuseGenerationError as exc:
+                        assert '[ref:before-send] [state:login]' in str(exc), exc
+                    else:
+                        raise AssertionError('sent on login page')
+                    submit.assert_called_once()
+                    page.js('window.__testOldDocument = true; document.body.innerHTML = ""')
+                    def mount_after_reload(browser, timeout):
+                        wait_for_navigation(browser)
+                        browser.js('document.body.innerHTML = "<section><textarea></textarea></section>"')
+                        return True
+                    with patch.object(engine, '_wait_ws_ready', side_effect=mount_after_reload) as reload_ready:
+                        assert engine.generate({}, 'synthetic', timeout=30) == {'ok': True}
+                        reload_ready.assert_called_once()
+                        assert submit.call_count == 2
+                page.js('document.body.innerHTML = \'<div role="alert">Loading</div>\'')
+                mounted_at = clock[0] + 3
                 with patch.object(module.time, 'sleep', delayed_editor), \
                      patch.object(engine, '_normalize_image', return_value=(png, 'image/png')):
                     upload_info = engine._attach_images(['fixture'], recovery_deadline=clock[0] + 120)
