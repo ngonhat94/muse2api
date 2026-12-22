@@ -24,13 +24,21 @@ class CIContract(unittest.TestCase):
         for job in jobs.values():
             self.assertEqual(job['runs-on'], 'ubuntu-latest')
         deploy = jobs['deploy']
-        self.assertEqual(deploy['if'], "github.event_name == 'push' && github.ref == 'refs/heads/master'")
+        release_gate = ("github.ref == 'refs/heads/master' && "
+                        "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')")
+        self.assertEqual(deploy['if'], release_gate)
+        release_steps = [step for step in jobs['build']['steps']
+                         if 'docker save' in step.get('run', '')
+                         or step.get('uses', '').startswith('actions/upload-artifact@')]
+        self.assertEqual(len(release_steps), 2)
+        for step in release_steps:
+            self.assertEqual(step['if'], release_gate)
         self.assertEqual(deploy['environment'], 'production')
         self.assertEqual(set(deploy['needs']), {'test', 'build'})
         self.assertFalse(deploy['concurrency']['cancel-in-progress'])
         self.assertEqual(deploy['env']['INSTABOX_API_KEY'], '${{ secrets.INSTABOX_API_KEY }}')
         triggers = workflow.get('on', workflow.get(True))  # YAML 1.1 treats on as boolean
-        self.assertEqual(set(triggers), {'push', 'pull_request'})
+        self.assertEqual(set(triggers), {'push', 'pull_request', 'workflow_dispatch'})
         self.assertEqual(triggers['push']['branches'], ['master'])
         self.assertEqual(triggers['pull_request']['branches'], ['master'])
 

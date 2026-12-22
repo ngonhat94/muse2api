@@ -1,5 +1,6 @@
 name: Backend CI and Instabox release
 on:
+  workflow_dispatch:
   pull_request:
     branches: [master]
   push:
@@ -58,17 +59,17 @@ jobs:
           python3 tests/ci_pot_runtime.py muse-pot-api-offline muse-pot-offline
           python3 tests/ci_pot_isolation.py muse-pot-guard-offline
       - name: Export exact tested image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: docker save "muse2api-muse2api-production:$GITHUB_SHA" | gzip > backend-image.tar.gz
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         with:
           name: backend-image-${{ github.sha }}
           path: backend-image.tar.gz
           retention-days: 2
           if-no-files-found: error
   deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: [test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 20
