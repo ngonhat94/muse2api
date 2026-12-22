@@ -420,6 +420,7 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
 
                 page.js('document.querySelector("textarea")?.remove(); document.body.insertAdjacentHTML("beforeend", \'<div role="alert">Unavailable</div>\')')
                 assert engine._reference_page_state() == 'alert-in-use'
+                assert '[composer:file]' in engine._reference_alert_detail()
                 assert not engine._restore_reference_page(clock[0] + 120, None, before_upload=True)
                 page.js('history.replaceState(null,"","/json/version"); window.__testOldDocument = true; delete window.__museReferenceAttempt; document.body.innerHTML = \'<div role="alert">Unavailable</div>\'')
                 with patch.object(page, 'send', wraps=page.send) as commands, \
@@ -513,6 +514,7 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     page.js('window.__museReferenceAttempt = {detached:true}; document.body.innerHTML = ' +
                             json.dumps(boundary.format(extra + retry)))
                     assert not engine._restore_reference_page(clock[0] + 120, None), extra
+                    assert engine._reference_alert_detail() == ' [surface:boundary] [action:retry] [composer:detached]'
 
                 for missing, repeated in (('Unavailable', False), ('Failed to fetch', False), ('', False), (None, False), (None, True), ('boundary', False)):
                     page.js('window.__testOldDocument = true; delete window.__museReferenceAttempt')

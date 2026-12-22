@@ -2963,14 +2963,18 @@ class MuseEngine:
             var heading = alerts[0].querySelector('h2,h3');
             var boundary = alerts.length === 1 && heading && visible(heading) &&
                 alerts[0].matches('div.flex.items-center.justify-center');
-            if (inspectAction) return '[surface:' + (boundary ? 'boundary' : 'other') + '] [action:' + kind +
-                (button?.closest('a,[role="link"]') ? '-link' : '') + ']';
+            var attempt = window.__museReferenceAttempt;
+            var selected = Array.from(document.querySelectorAll('input[type="file"]')).some(node => node.files.length);
+            if (inspectAction) {
+                var evidence = selected ? 'file' : attempt?.detached ? 'detached' : 'mounted';
+                return '[surface:' + (boundary ? 'boundary' : 'other') + '] [action:' + kind +
+                    (button?.closest('a,[role="link"]') ? '-link' : '') + ']' + (attempt ? ' [composer:' + evidence + ']' : '');
+            }
             if (/sign[ -]?in|log[ -]?in|session expired|đăng nhập|登录|会话已过期/i.test(message) || kind === 'login') return 'alert-login';
             if (/rate limit|too many requests|quota|insufficient credits|hạn mức|额度不足|请求过于频繁/i.test(message)) return 'alert-limit';
             if (/blocked|forbidden|access denied|captcha|verify|verification|suspended|permission denied|xác minh|验证|封禁|禁止访问/i.test(message)) return 'alert-blocked';
             if (document.querySelector('textarea')) return 'alert-with-editor';
-            var attempt = window.__museReferenceAttempt;
-            if ((attempt && !attempt.detached) || Array.from(document.querySelectorAll('input[type="file"]')).some(node => node.files.length) ||
+            if ((attempt && !attempt.detached) || selected ||
                 alerts.some(node => node.querySelector('form,input,[role="textbox"]'))) return 'alert-in-use';
             if (/maintenance|service unavailable|overloaded|at capacity|temporarily unavailable|维护中|服务不可用/i.test(message)) return 'alert-service';
             if (/workspace (?:is )?(?:disabled|unavailable|not found)|no workspace|工作区不可用/i.test(message)) return 'alert-workspace';
@@ -3016,6 +3020,10 @@ class MuseEngine:
     _RECOVERABLE_BEFORE_UPLOAD = ('missing-textarea', 'alert-no-editor', 'alert-network', 'alert-page-error',
                                   'alert-action', 'alert-icon')
 
+    def _reference_alert_detail(self):
+        action = self.page.js(self._REFERENCE_PAGE_JS + '(' + json.dumps(self._NEW_THREAD_URL) + ',false,false,true)')
+        return ' ' + action if isinstance(action, str) and action.startswith('[surface:') else ''
+
     def _wait_reference_page(self, deadline, stop_event, stage, *, reconnect=False, allow_probe=False):
         clicked = False
         started = time.monotonic()
@@ -3047,9 +3055,7 @@ class MuseEngine:
                 detail = f' [page-http:{status}]'
             hydrated = self.page.js("document.querySelector('[data-hatch-shell-hydration-state]')?.getAttribute('data-hatch-shell-hydration-state')")
             detail += ' [shell:absent]' if not hydrated else ' [shell:ready]' if hydrated == 'hydrated' else ' [shell:loading]'
-            action = self.page.js(self._REFERENCE_PAGE_JS + '(' + json.dumps(self._NEW_THREAD_URL) + ',false,false,true)')
-            if isinstance(action, str) and action.startswith('[surface:'):
-                detail += ' ' + action
+            detail += self._reference_alert_detail()
         if stage == 'restore':
             detail += ' [retry:clicked]' if clicked else ' [retry:skipped]'
         raise MuseGenerationError(f'Muse editor unavailable [ref:{stage}] [state:{previous or "timeout"}]{detail}')
@@ -3240,7 +3246,9 @@ class MuseEngine:
                 return self._upload_reference_files(files, stop_event=stop_event)
             except _LostReferenceComposer as exc:
                 if not self._restore_reference_page(recovery_deadline, stop_event):
-                    raise _LostReferenceComposer(f'{exc} [restore:skipped/{self._reference_page_state()}]') from exc
+                    state = self._reference_page_state()
+                    detail = self._reference_alert_detail() if state == 'alert-in-use' else ''
+                    raise _LostReferenceComposer(f'{exc} [restore:skipped/{state}]{detail}') from exc
         elif not self._restore_reference_page(recovery_deadline, stop_event, before_upload=True):
             raise MuseGenerationError('Muse editor unavailable [ref:before-upload] [restore:skipped]')
         try:
