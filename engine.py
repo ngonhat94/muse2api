@@ -1559,6 +1559,8 @@ class MuseEngine:
             "return JSON.stringify({x:Math.round(r.left+r.width/2),"
             "y:Math.round(r.top+r.height/2)});})()")
         if not rect:
+            if deadline is not None:
+                raise MuseGenerationError('Muse editor unavailable [ref:send] [state:missing-visible-editor]')
             raise MuseGenerationError("找不到聊天输入框")
         c = json.loads(rect)
         for t in ("mousePressed", "mouseReleased"):
@@ -3063,7 +3065,7 @@ class MuseEngine:
             time.sleep(0.25)
         if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
             previous = 'stopped'
-        if stage == 'before-upload' and previous in self._RECOVERABLE_BEFORE_UPLOAD:
+        if stage in ('before-upload', 'before-send') and previous in self._RECOVERABLE_BEFORE_UPLOAD:
             return False
         detail = ''
         if previous in ('alert-no-editor', 'alert-action', 'alert-icon', 'alert-page-error', 'alert-network'):
@@ -3409,6 +3411,9 @@ class MuseEngine:
         upload = self._attach_images(refs, recovery_deadline=deadline, stop_event=stop_event) if refs else None
         if not refs:
             self._clear_attachments()
+            if expect in ('image', 'video') and not self._wait_reference_page(deadline, stop_event, 'before-send'):
+                if not self._restore_reference_page(deadline, stop_event, before_upload=True):
+                    raise MuseGenerationError('Muse editor unavailable [ref:before-send] [restore:skipped]')
         local = self._ensure_local()
         previous = getattr(local, 'no_resubmit', False)
         local.no_resubmit = no_resubmit or expect in ('image', 'video')
