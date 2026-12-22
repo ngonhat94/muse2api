@@ -165,6 +165,72 @@ except engine_mod.MuseAuthError:
     editor._apply_cookies.assert_not_called()
 print('PASS pre-upload 401 recovery and guards')
 
+def media_fixture(*statuses, denied_at=None):
+    editor = editor_fixture()
+    emit = editor.page.observe_events.side_effect
+    stages = iter(['prepare', 'probe', 'reload', 'verify', 'send'] if len(statuses) > 1
+                  else ['prepare', 'probe', 'send'])
+    editor.page.observe_events.side_effect = lambda observer: emit(observer) if next(stages) == denied_at else nullcontext()
+    editor.ensure_page = Mock()
+    editor.reset_thread = Mock()
+    editor._scroll_bottom = Mock()
+    editor._clear_attachments = Mock()
+    editor._reference_page_state.return_value = 'ready'
+    editor._wait_reference_page = Mock(return_value=True)
+    editor.browser_workspace_status = Mock(side_effect=statuses)
+    editor._generate_attached = Mock(return_value={'ok': True})
+    return editor
+
+for initial, denied_at in [('401', None), ('unavailable', None), ('assigned', 'prepare')]:
+    editor = media_fixture(initial, 'assigned', denied_at=denied_at)
+    assert editor.generate({'hatch_sess': OLD}, 'fixture', account_id='acc-test')['ok']
+    editor.renew_session_http.assert_called_once()
+    assert editor.browser_workspace_status.call_count == 2
+    editor._generate_attached.assert_called_once()
+
+for account, timeout, statuses in [('other', 120, []), ('acc-test', 1, []), ('acc-test', 120, ['401', '401']),
+                                   ('acc-test', 120, ['wrong-route'])]:
+    editor = media_fixture(*statuses)
+    try:
+        editor.generate({'hatch_sess': OLD}, 'fixture', account_id=account, timeout=timeout)
+        raise AssertionError('unsafe workspace accepted')
+    except engine_mod.MuseGenerationError as exc:
+        assert '[ref:preflight]' in str(exc)
+    editor._generate_attached.assert_not_called()
+    assert editor.renew_session_http.call_count == int(len(statuses) == 2)
+
+for denied_at in ('reload', 'cancel'):
+    editor = media_fixture('401', 'assigned', denied_at=denied_at)
+    stop = Mock()
+    stop.is_set.side_effect = [False, denied_at == 'cancel']
+    if denied_at == 'reload':
+        stop = None
+    try:
+        editor.generate({'hatch_sess': OLD}, 'fixture', account_id='acc-test', stop_event=stop)
+        raise AssertionError('unsafe submission')
+    except engine_mod.MuseGenerationError as exc:
+        assert '[ref:preflight]' in str(exc)
+    editor._generate_attached.assert_not_called()
+    assert editor.renew_session_http.call_count == int(denied_at == 'reload')
+
+editor = media_fixture('assigned', denied_at='send')
+editor._generate_attached.side_effect = engine_mod.MuseDeliveryUncertain('[delivery:unconfirmed] [media:idle]')
+try:
+    editor.generate({'hatch_sess': OLD}, 'fixture', account_id='acc-test')
+    raise AssertionError('uncertain delivery accepted')
+except engine_mod.MuseDeliveryUncertain as exc:
+    assert '[scope:hatch]' in str(exc) and 'private' not in str(exc)
+editor._generate_attached.assert_called_once()
+editor.renew_session_http.assert_not_called()
+assert editor._last_http_renew['acc-test'] == engine_mod.RENEW_REQUIRED
+app.engine._last_http_renew[aid] = engine_mod.RENEW_REQUIRED
+app.store.mark(aid, True, '')
+with patch.object(app.engine, 'renew_session_http', return_value={'ok': True}) as renew:
+    app._renew_and_persist(aid)
+    app._renew_and_persist(aid)
+    renew.assert_called_once()
+print('PASS prompt-only workspace preflight and no replay after Hatch 401')
+
 
 def workspace_fixture():
     editor = editor_fixture()
