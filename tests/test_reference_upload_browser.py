@@ -435,6 +435,37 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                         assert engine.generate({}, 'synthetic', timeout=30) == {'ok': True}
                         reload_ready.assert_called_once()
                         assert submit.call_count == 2
+                engine.cfg.media_dir = home
+                page.send('Emulation.setFocusEmulationEnabled', {'enabled': True})
+                with patch.object(engine, 'ensure_page'), patch.object(engine, 'reset_thread'), \
+                     patch.object(engine, '_wait_attachment', side_effect=RuntimeError('after-send')):
+                    for blocked in (False, True):
+                        page.js('''window.sent = []; window.remount = false;
+                            document.body.innerHTML = '<section><textarea></textarea><button>Send</button></section>';
+                            document.querySelector('button').onclick = () => window.sent.push(document.querySelector('textarea').value);
+                            document.querySelector('textarea').focus = function() {
+                                HTMLTextAreaElement.prototype.focus.call(this);
+                                this.remove(); window.remount = 3;
+                            }''')
+                        def remount(seconds):
+                            advance(seconds)
+                            if page.js('window.remount && --window.remount === 0'):
+                                page.js('''window.remount = false;
+                                    document.querySelector('section').insertAdjacentHTML('afterbegin',
+                                        '<textarea></textarea>%s')''' % ('<input type="password">' if blocked else ''))
+                        with patch.object(module.time, 'sleep', remount):
+                            try:
+                                engine.generate({}, 'synthetic', timeout=30)
+                            except module.MuseGenerationError as exc:
+                                assert blocked and '[state:login]' in str(exc), exc
+                                assert page.js('document.querySelector("textarea").value') == ''
+                            except RuntimeError as exc:
+                                assert not blocked and str(exc) == 'after-send', exc
+                            else:
+                                raise AssertionError('unexpected generation result')
+                        assert page.js('window.remount') == 0
+                        assert page.js('window.sent') == ([] if blocked else ['synthetic'])
+                page.send('Emulation.setFocusEmulationEnabled', {'enabled': False})
                 page.js('document.body.innerHTML = \'<div role="alert">Loading</div>\'')
                 mounted_at = clock[0] + 3
                 with patch.object(module.time, 'sleep', delayed_editor), \
