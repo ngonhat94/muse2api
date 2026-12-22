@@ -279,6 +279,7 @@ for initial, probe, final, expected in [
         ('alert-page-error', 'assigned', 'alert-page-error', 'assigned'),
         ('alert-page-error', '401', 'ready', '401'),
         ('alert-page-error', 'unavailable', 'ready', 'unavailable'),
+        ('alert-page-error', 'unavailable-final', 'ready', 'unavailable-final'),
         ('alert-login', 'assigned', 'ready', 'not-run'),
         ('thread-active', 'assigned', 'ready', 'not-run'),
         ('alert-limit', 'assigned', 'ready', 'not-run')]:
@@ -295,8 +296,33 @@ for initial, probe, final, expected in [
             assert expected is None
         except engine_mod.MuseSessionUnavailable as exc:
             assert expected and f'[session:browser-{expected}]' in str(exc), exc
-    assert sum(bool(entry.kwargs.get('await_promise')) for entry in fresh.js.call_args_list) == int(expected != 'not-run')
+    probes = 3 if probe == 'unavailable' else int(expected != 'not-run')
+    assert sum(bool(entry.kwargs.get('await_promise')) for entry in fresh.js.call_args_list) == probes
     assert fresh.send.call_count == (2 if initial == 'alert-page-error' and probe == 'assigned' else 1)
+
+editor = editor_fixture()
+fresh = Mock()
+fresh.observe_events.side_effect = editor.page.observe_events.side_effect
+fresh.js.return_value = editor._NEW_THREAD_URL
+editor._open_page = Mock(return_value=fresh)
+editor._wait_reference_page.side_effect = [False, True]
+editor.browser_workspace_status = Mock(side_effect=['unavailable', 'assigned'])
+with patch('time.sleep') as sleep:
+    assert editor._reopen_reference_editor('acc-test', {}, {'hatch_sess': OLD}, {}, time.monotonic() + 90, None)
+    sleep.assert_called_once_with(3)
+assert [entry.args[0] for entry in fresh.send.call_args_list] == ['Page.navigate', 'Page.reload']
+
+def deny_after_reload(*args, **kwargs):
+    fresh.observe_events.side_effect(fresh.observe_events.call_args.args[0])
+    return True
+
+editor._wait_reference_page.side_effect = deny_after_reload
+editor.browser_workspace_status = Mock(return_value='assigned')
+try:
+    editor._reopen_reference_editor('acc-test', {}, {'hatch_sess': OLD}, {}, time.monotonic() + 90, None)
+    raise AssertionError('accepted Hatch 401 after reload')
+except engine_mod.MuseSessionUnavailable as exc:
+    assert '[scope:hatch]' in str(exc) and '[session:browser-assigned]' in str(exc)
 
 for payload, budget, count in [({'status': 'unavailable'}, 20, 3),
                                ({'status': 'unavailable'}, 10, 1),

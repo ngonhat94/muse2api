@@ -3163,11 +3163,15 @@ class MuseEngine:
                 const response = await fetch('/api/session', {mode:'same-origin', cache:'no-store', redirect:'error',
                     signal:AbortSignal.timeout(7000)});
                 if (response.status !== 200) return response.status === 401 ? '401' : 'http-error';
-                const status = (await response.json())?.status;
+                const session = await response.json();
+                const status = session?.status;
+                const issue = session?.vm_resolution_issue;
+                if (status === 'unavailable' && issue != null && issue.kind !== 'retryable')
+                    return 'unavailable-final';
                 return ['assigned','unavailable','unassigned'].includes(status) ? status : 'unknown';
             } catch { return 'fetch-error'; }
         })()""", await_promise=True, timeout=9)
-        return result if result in ('assigned', 'unavailable', 'unassigned', '401', 'http-error',
+        return result if result in ('assigned', 'unavailable', 'unavailable-final', 'unassigned', '401', 'http-error',
                                     'wrong-route', 'unknown', 'fetch-error') else 'invalid'
 
     def _reopen_reference_editor(self, account_id, proxy, cookies, expires, deadline, stop_event):
@@ -3184,10 +3188,24 @@ class MuseEngine:
                 ready = self._wait_reference_page(deadline, stop_event, 'restore', allow_probe=True)
                 if time.monotonic() + 9 >= deadline or (stop_event and stop_event.is_set()):
                     return False
-                probe = self.browser_workspace_status()
+                for delay in (0, 3, 7):
+                    if delay:
+                        if time.monotonic() + delay + 12 >= deadline:
+                            break
+                        if stop_event is None:
+                            time.sleep(delay)
+                        elif stop_event.wait(delay):
+                            return False
+                        if (self.current_acc_id != account_id or time.monotonic() + 9 >= deadline
+                                or self._reference_page_state(fresh=True) not in ('ready', 'alert-page-error')):
+                            break
+                    probe = self.browser_workspace_status()
+                    if probe != 'unavailable':
+                        break
                 if probe != 'assigned':
                     raise MuseGenerationError('Muse chưa xác nhận workspace trong trình duyệt.')
-                if not ready and self._reference_page_state(fresh=True) == 'alert-page-error':
+                if ((not ready or signals.workspace_denied())
+                        and self._reference_page_state(fresh=True) in ('ready', 'alert-page-error')):
                     if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
                         return False
                     if self.page.js('location.href') != self._NEW_THREAD_URL:
@@ -3196,11 +3214,14 @@ class MuseEngine:
                     signals.sockets.clear()
                     self.page.send('Page.reload', {'ignoreCache': True})
                 self._wait_reference_page(deadline, stop_event, 'restore')
+                if signals.workspace_denied():
+                    raise MuseGenerationError('Muse trả 401 sau khi tải lại.')
             except MuseGenerationError as exc:
                 raise MuseSessionUnavailable(
                     f'{exc} Chưa gửi yêu cầu tạo nội dung. [session:browser-{probe}]{signals.detail()}') from exc
             finally:
-                self._save_browser_rotation(account_id, cookies)
+                if self.current_acc_id == account_id:
+                    self._save_browser_rotation(account_id, cookies)
         if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
             return False
         self._last_http_renew[account_id] = time.time()
