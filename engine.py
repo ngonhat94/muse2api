@@ -2969,7 +2969,8 @@ class MuseEngine:
             if (/rate limit|too many requests|quota|insufficient credits|hạn mức|额度不足|请求过于频繁/i.test(message)) return 'alert-limit';
             if (/blocked|forbidden|access denied|captcha|verify|verification|suspended|permission denied|xác minh|验证|封禁|禁止访问/i.test(message)) return 'alert-blocked';
             if (document.querySelector('textarea')) return 'alert-with-editor';
-            if (window.__museReferenceAttempt || Array.from(document.querySelectorAll('input[type="file"]')).some(node => node.files.length) ||
+            var attempt = window.__museReferenceAttempt;
+            if ((attempt && !attempt.detached) || Array.from(document.querySelectorAll('input[type="file"]')).some(node => node.files.length) ||
                 alerts.some(node => node.querySelector('form,input,[role="textbox"]'))) return 'alert-in-use';
             if (/maintenance|service unavailable|overloaded|at capacity|temporarily unavailable|维护中|服务不可用/i.test(message)) return 'alert-service';
             if (/workspace (?:is )?(?:disabled|unavailable|not found)|no workspace|工作区不可用/i.test(message)) return 'alert-workspace';
@@ -2978,13 +2979,16 @@ class MuseEngine:
             var loadError = boundary && /^(something went wrong|application error|(?:we couldn['’]t|unable to|failed to) load (?:this |the |your )?(?:page|thread|chat|workspace)|this page couldn['’]t load|đã xảy ra lỗi|không thể tải trang|出了点问题|页面加载失败)[.!]?$/i.test(heading.innerText.trim());
             var resetPage = loadError && kind === 'retry' && location.href === url &&
                 document.querySelector('[data-hatch-shell-hydration-state="hydrated"]');
-            if (fresh && reconnect && alerts.length === 1 && (resetPage || (network && kind === 'reconnect')) &&
+            if (attempt && (!resetPage || document.querySelector('form,input,[role="textbox"],img[src^="blob:"],img[src^="data:image/"],[data-testid="hatch-composer-placeholder-overlay"]'))) return 'alert-in-use';
+            if ((attempt || (fresh && reconnect)) && alerts.length === 1 && (resetPage || (network && kind === 'reconnect')) &&
                 button.matches('button:not(:disabled)') && !button.form && !button.closest('a,form,[role="link"],[aria-disabled="true"]') &&
                 !button.hasAttribute('aria-labelledby') && !document.querySelector('[aria-busy="true"],progress') &&
                 !/send|sent|submit|generat|delivery|upload|attachment|image|video|payment|purchase|gửi|tạo ảnh|tải lên|发送|生成|上传/i.test(message)) {
+                if (attempt) return 'alert-detached';
                 button.click();
                 return 'reconnecting';
             }
+            if (attempt) return 'alert-in-use';
             if (network) return 'alert-network';
             if (loadError || /application error|client-side exception|failed to load|something went wrong/i.test(message)) return 'alert-page-error';
             if (!message) return 'alert-icon';
@@ -3171,7 +3175,7 @@ class MuseEngine:
     def _restore_reference_page(self, deadline, stop_event, *, before_upload=False):
         if time.monotonic() >= deadline or (stop_event and stop_event.is_set()):
             return False
-        allowed = self._RECOVERABLE_BEFORE_UPLOAD if before_upload else ('missing-textarea',)
+        allowed = self._RECOVERABLE_BEFORE_UPLOAD if before_upload else ('missing-textarea', 'alert-detached')
         state = self._reference_page_state()
         if state not in allowed:
             return False
@@ -3353,7 +3357,13 @@ class MuseEngine:
         finally:
             if image_check:
                 try:
-                    self.page.js('if (window.__museReferenceAttempt) { delete window.__museReferenceAttempt.file; delete window.__museReferenceAttempt.root; }')
+                    self.page.js('''(function(){
+                        var attempt = window.__museReferenceAttempt;
+                        if (!attempt) return;
+                        attempt.detached = attempt.root?.isConnected === false;
+                        delete attempt.file;
+                        delete attempt.root;
+                    })()''')
                 except Exception:
                     pass
 

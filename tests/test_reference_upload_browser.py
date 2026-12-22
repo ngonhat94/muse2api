@@ -508,7 +508,13 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                     assert engine._wait_reference_page(started + 60, None, 'restore', reconnect=True)
                 assert page.js('window.clicks') == 1
 
-                for missing, repeated in (('Unavailable', False), ('Failed to fetch', False), ('', False), (None, False), (None, True)):
+                for extra in ['<input>', '<progress></progress>', '<img src="data:image/png,">',
+                              'Quota exceeded', 'Upload failed', '<form></form>', 'Verify identity']:
+                    page.js('window.__museReferenceAttempt = {detached:true}; document.body.innerHTML = ' +
+                            json.dumps(boundary.format(extra + retry)))
+                    assert not engine._restore_reference_page(clock[0] + 120, None), extra
+
+                for missing, repeated in (('Unavailable', False), ('Failed to fetch', False), ('', False), (None, False), (None, True), ('boundary', False)):
                     page.js('window.__testOldDocument = true; delete window.__museReferenceAttempt')
                     page.js('''document.body.innerHTML = '<section><textarea></textarea><input type="file"></section>';
                         document.querySelector('input').onchange = event => {
@@ -516,11 +522,14 @@ with tempfile.TemporaryDirectory(prefix="muse-upload-check-", dir=Path.home()) a
                             image.src = URL.createObjectURL(event.target.files[0]);
                             event.target.parentNode.append(image);
                         }''')
-                    if missing is not None:
+                    if missing is not None and missing != 'boundary':
                         page.js('document.body.innerHTML = ' + json.dumps(f'<div role="alert">{missing}</div>'))
                     def lose_editor(seconds):
                         page.js('if (document.querySelector("textarea:disabled")) document.querySelector("textarea").disabled = false')
-                        page.js('''if (document.querySelector('input')?.files.length && window.__museReferenceAttempt?.status === 'verified') document.querySelector('textarea')?.remove()''')
+                        if missing == 'boundary':
+                            page.js('if (document.querySelector("input")?.files.length && window.__museReferenceAttempt?.status === "verified") document.body.innerHTML = ' + json.dumps(boundary.format(retry)))
+                        else:
+                            page.js('''if (document.querySelector('input')?.files.length && window.__museReferenceAttempt?.status === 'verified') document.querySelector('textarea')?.remove()''')
                         advance(seconds)
                     with patch.object(engine, '_wait_ws_ready', side_effect=mount_fresh_editor) as ready, \
                          patch.object(module.time, 'sleep', lose_editor), \
