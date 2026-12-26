@@ -23,6 +23,31 @@ from affiliate_ugc import UgcPlanRequest, fallback_ugc_plan, parse_ai_ugc_plan, 
 
 
 class AffiliateUgcTests(unittest.TestCase):
+    def test_household_demonstration(self):
+        req = UgcPlanRequest(product_name='Nồi chiên không dầu', product_description='Shop: ABC\nNướng bánh; Hâm nóng')
+        self.assertIn('first hand action', ugc_dialogue_brief(req))
+        raw = {'dialogue': 'Mình cho bánh vào giỏ để nướng nhé.', 'demo': {
+            'opening': 'Open the basket on the kitchen counter.', 'actions': 'Place bread in the basket and close it.'}}
+        plan = parse_ai_ugc_plan(json.dumps(raw), req)
+        self.assertIn('kitchen counter', plan['first_frame_prompt'])
+        self.assertIn('Place bread', plan['video_prompt'])
+        for result in (plan, fallback_ugc_plan(req), parse_ai_ugc_plan(json.dumps(dict(raw, demo=None)), req)):
+            self.assertNotIn('shoulder height', result['first_frame_prompt'])
+            self.assertNotIn('right hand', result['video_prompt'])
+            self.assertIn('Hâm nóng', result['video_prompt'])
+            self.assertNotIn('ABC', result['video_prompt'])
+            self.assertIn('4.8 syllables', result['video_prompt'])
+            self.assertIn('@Image1', result['first_frame_prompt'])
+
+    def test_household_unknown_name_and_fallback(self):
+        req = UgcPlanRequest(product_name='X100', duration=20, language='en')
+        raw = {'dialogue': 'Watch how the lid opens.', 'demo': {'opening': 'On the floor.', 'actions': 'Open the lid.'}}
+        self.assertIn('Open the lid.', parse_ai_ugc_plan(json.dumps(raw), req)['video_prompt'])
+        for name in ('Máy hút bụi', 'Cây lau nhà', 'Rice cooker', 'Quạt đứng'):
+            plan = fallback_ugc_plan(req.model_copy(update={'product_name': name}))
+            self.assertIn('working position', plan['first_frame_prompt'])
+            self.assertIn('20-second', plan['video_prompt'])
+
     def test_vietnamese_15s_delivery(self):
         benefits = 'Gấp gọn; Dễ vệ sinh; Có quai xách'
         req = UgcPlanRequest(product_name='Túi vải', product_description=benefits + '; Có ngăn phụ')
