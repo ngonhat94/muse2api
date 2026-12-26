@@ -3286,6 +3286,7 @@ async def plan_affiliate_ugc(req: UgcPlanRequest, principal=Depends(auth)):
     identity = {k: principal[k] for k in ('id', 'role', 'key_version') if k in principal}
     lang_label = 'Vietnamese' if req.language == 'vi' else 'English'
     schema = {'hook': 'short title', 'dialogue': 'spoken UGC review script'}
+    schema['demo'] = 'household demonstration object or null'
     if req.language == 'vi' and req.duration == 15:
         schema['detailed_dialogue'] = 'alternative complete product review script'
     prompt = (

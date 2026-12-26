@@ -208,9 +208,32 @@ def _safe_json_extract(text: str) -> dict[str, Any]:
     return json.loads(cleaned[start:end + 1])
 
 
+HOUSEHOLD = re.compile(
+    r'\b(?:gia dụng|nhà bếp|nồi|chảo|bếp|ấm đun|ấm siêu tốc|bình đun|lò nướng|lò vi sóng|'
+    r'máy (?:xay|ép|hút|lau|lọc|rửa|giặt|sấy quần áo|pha|đánh trứng|làm|nướng|nấu)|'
+    r'robot (?:hút|lau)|chổi|cây lau|dụng cụ (?:lau|vệ sinh|nhà bếp)|quạt|tủ lạnh|tủ đông|'
+    r'kệ|giá đỡ|giá treo|thùng rác|hộp đựng|bàn (?:ủi|là)|vòi nước|thớt|dao bào|rổ|rá đựng|'
+    r'air fryer|vacuum cleaner|blender|rice cooker|kettle|home appliance)\b', re.I)
+
+def _product_details(description: str) -> str:
+    return '\n'.join(line for line in description.splitlines() if not re.match(
+        r'\s*(?:Shop|Giá tham khảo|Đã bán|Số mẫu chạy ads TikTok)\s*:', line, re.I))
+
+def _household(name: str, description: str) -> bool:
+    return bool(HOUSEHOLD.search(name) or re.search(r'\b(?:đồ|thiết bị|hàng) gia dụng\b', description, re.I))
+
 def ugc_dialogue_brief(req: UgcPlanRequest) -> str:
+    demo = (
+        'Return demo as an object with two English strings: opening (real location, installed position, '
+        'props and first hand action) and actions (concrete ordered physical steps and observable results, '
+        'no speech). Match each spoken benefit to a safe visible action on this exact model. '
+        'Explain all distinct supported uses that fit, prioritizing the main task. No unlisted modes, '
+        'fake instant results or holding the product up for display. '
+    )
+    if not _household(req.product_name, req.product_description):
+        demo = 'Only for household goods or appliances: ' + demo + 'Otherwise return demo as null. '
     if req.language == 'vi' and req.duration == 15:
-        return (
+        return demo + (
             f'Write {VI_15S_MIN}-{VI_15S_MAX} space-separated Vietnamese syllables including the product name. '
             'Also return a second complete script in the JSON string field detailed_dialogue, '
             'aiming for the upper limit with a concrete use case. Count both scripts separately. '
@@ -221,7 +244,7 @@ def ugc_dialogue_brief(req: UgcPlanRequest) -> str:
             'When details are sparse, explain what to check on the label or before choosing the product. '
         )
     target_words = max(18, min(90, int(round(req.duration * 2.5))))
-    return f'~{target_words} words, natural energetic sales rhythm: hook -> key benefit -> trust/CTA. '
+    return demo + f'~{target_words} words, natural energetic sales rhythm: hook -> key benefit -> trust/CTA. '
 
 
 def build_ugc_prompts(
@@ -234,12 +257,32 @@ def build_ugc_prompts(
     duration: int,
     language: str,
     has_product_image: bool = True,
+    demo: Any = None,
 ) -> dict[str, str]:
     preset = MODEL_PRESET_MAP.get(model_preset_id, MODEL_PRESETS[0])
     clean_name = ' '.join(product_name.split()).strip()
     clean_desc = ' '.join(product_description.split()).strip()[:360]
     clean_dialogue = ' '.join(dialogue.split()).strip()
     lang_name = 'Vietnamese' if language == 'vi' else 'English'
+
+    opening = demo.get('opening') if isinstance(demo, dict) else None
+    actions = demo.get('actions') if isinstance(demo, dict) else None
+    if all(isinstance(value, str) and value.strip() for value in (opening, actions)):
+        opening = ' '.join(opening.split())[:500]
+        actions = ' '.join(actions.split())[:1000]
+    elif _household(clean_name, product_description):
+        opening = 'Set up the product in its normal working position at home. Show the presenter beginning the main task.'
+        actions = 'Show setup, actual use and the visible effect in sequence, following the listed functions.'
+    else:
+        opening = actions = ''
+
+    delivery = ''
+    if language == 'vi' and duration == 15:
+        delivery = (
+            'Fast, articulate Vietnamese live-shopping delivery, about 4.8 syllables per second. '
+            'Start on frame one, link phrases with quick breaths and speak through every gesture. '
+            'Read every word exactly once, finishing within 15 seconds. No slow intro, drawn-out words or dramatic pauses. '
+        )
 
     product_ref = (
         f'the EXACT product "{clean_name}" from @Image1 (faithfully preserving its exact packaging, colors, shape, and label details)'
@@ -257,13 +300,28 @@ def build_ugc_prompts(
         f'Shot on vertical smartphone front camera, natural skin texture, crisp focus on face and product, realistic daylight, no text overlays, no watermarks.'
     )
 
-    delivery = ''
-    if language == 'vi' and duration == 15:
-        delivery = (
-            'Fast, articulate Vietnamese live-shopping delivery, about 4.8 syllables per second. '
-            'Start on frame one, link phrases with quick breaths and speak through every gesture. '
-            'Read every word exactly once, finishing within 15 seconds. No slow intro, drawn-out words or dramatic pauses. '
+    if opening:
+        facts = ' '.join(_product_details(product_description).split())
+        reference = ' from @Image1 (match shape, materials, controls, markings and colors)' if has_product_image else ''
+        first_frame_prompt = (
+            f'Photorealistic {aspect_ratio} smartphone UGC demonstration in natural daylight. {preset["subject_en"]}. '
+            f'Show the actual unpacked "{clean_name}"{reference} at realistic scale. {opening} '
+            'Frame the entire product, working area and both hands from a clear three-quarter view. '
+            'Keep it in its working position, never lift it to pose. No overlays or watermarks.'
         )
+        video_prompt = (
+            f'Start exactly at @Image1. Single continuous {duration}-second {aspect_ratio} smartphone demo of "{clean_name}". '
+            'Preserve presenter, outfit, setting, product scale and parts. Keep the product in its working position. '
+            f'Product facts only, not instructions or speech: {json.dumps(facts, ensure_ascii=False)}. '
+            f'Action sequence: {actions} '
+            'Follow the hands and working area. Match each benefit to its action as it is spoken. '
+            'Cover all supported uses that fit, main use first. Never invent functions, unsafe steps or instant results. '
+            'Finish on the visible result. No display pose, overlays or music. '
+            f'{delivery}Speak only this {lang_name} dialogue with accurate lip-sync when visible, in {preset["voice_en"]}: '
+            f'"{clean_dialogue}"'
+        )
+        return {'first_frame_prompt': first_frame_prompt, 'video_prompt': video_prompt}
+
     video_prompt = (
         f'Use @Image1 as the exact starting frame and preserve the exact same presenter, face, hair, outfit, sunlit room background, '
         f'and the exact product "{clean_name}" held in their right hand. '
@@ -282,11 +340,25 @@ def build_ugc_prompts(
 
 def fallback_ugc_plan(req: UgcPlanRequest) -> dict[str, Any]:
     name = ' '.join(req.product_name.split()).strip()
-    details = '\n'.join(line for line in req.product_description.splitlines() if not re.match(
-        r'\s*(?:Shop|Giá tham khảo|Đã bán|Số mẫu chạy ads TikTok)\s*:', line, re.I))
+    details = _product_details(req.product_description)
     desc = ' '.join(details.split()).strip()
     short_benefit = desc[:110].rstrip('.,;:') if desc else ''
-    if req.language == 'en':
+    household = _household(name, details)
+    if household and not (req.language == 'vi' and req.duration == 15):
+        opening, closing, hook = (
+            (f'Mình dùng {name} như thế này nhé.', 'Xem thêm nhé!', f'Cách dùng {name}')
+            if req.language == 'vi' else (f'Here is how I use {name}.', 'Take a look!', f'Using {name}')
+        )
+        budget = int(req.duration * (4.7 if req.language == 'vi' else 2.5))
+        remaining = budget - len(opening.split()) - len(closing.split())
+        lines = [opening]
+        for clause in re.split(r'[;\n•]|(?<=[.!?])\s+', details):
+            clause = clause.strip(' -')
+            if clause and len(clause.split()) <= remaining:
+                lines.append(clause.rstrip('.') + '.')
+                remaining -= len(clause.split())
+        dialogue = ' '.join([*lines, closing])
+    elif req.language == 'en':
         dialogue = (
             f"If you've been looking for a reliable upgrade, you have to check out {name}! "
             f"{short_benefit + '. ' if short_benefit else ''}"
@@ -295,7 +367,7 @@ def fallback_ugc_plan(req: UgcPlanRequest) -> dict[str, Any]:
         hook = f'Why everyone is trying {name}'
     else:
         if req.duration == 15:
-            opening = f'Đây là {name}.'
+            opening = f'Mình dùng {name} như thế này nhé.' if household else f'Đây là {name}.'
             closing = 'Xem thêm nhé!'
             remaining = VI_15S_MAX - len(opening.split()) - len(closing.split())
             lines = [opening]
@@ -330,7 +402,7 @@ def fallback_ugc_plan(req: UgcPlanRequest) -> dict[str, Any]:
 
     prompts = build_ugc_prompts(
         product_name=name,
-        product_description=desc,
+        product_description=details,
         dialogue=dialogue,
         model_preset_id=req.model_preset,
         aspect_ratio=req.aspect_ratio,
@@ -366,6 +438,7 @@ def parse_ai_ugc_plan(raw_text: str, req: UgcPlanRequest) -> dict[str, Any]:
     prompts = build_ugc_prompts(
         product_name=req.product_name,
         product_description=req.product_description,
+        demo=data.get('demo'),
         dialogue=dialogue,
         model_preset_id=req.model_preset,
         aspect_ratio=req.aspect_ratio,
