@@ -62,6 +62,52 @@ class AffiliateUgcTests(unittest.TestCase):
             self.assertEqual(client.post(endpoint+'export', headers=headers, json=export).content, b'mp4')
             render.assert_called_once_with(source.return_value.path, export['dialogue'], clip)
 
+    @patch.dict(os.environ, HOTRADAR_ORIGIN='http://127.0.0.1:8787')
+    @patch('shopee_video.download', return_value=b'')
+    @patch('shopee_video._lookup_json')
+    def test_shopee_catalog(self, lookup, download):
+        client = TestClient(app.app)
+        headers = {'Authorization': 'Bearer ' + app.CFG.api_key}
+
+        def resolve(item):
+            return client.post('/v1/affiliate/shopee/resolve', headers=headers,
+                               json={'url': f'https://shopee.vn/product/555/{item}?private=1'})
+
+        cdn = 'https://cf.shopee.vn/file/'
+        lookup.return_value = dict(pid='1__666__555', platform=1, name='Radar LED', thumb=cdn+'abc', price=98000)
+        result = resolve(666).json()
+        self.assertEqual(result['gallery'], [cdn+'abc'])
+        self.assertEqual(result['price'], 98000)
+        lookup.assert_called_once_with('http://127.0.0.1:8787/api/product/1__666__555', 1)
+        bee = dict(product_base_id='1__667__555', platform_id=1, shop_id_platform=555,
+                   product_id_platform=667, name='Bee LED', description='Đèn bàn', price=125000,
+                   url_thumbnail=cdn+'abc', url_images=[cdn+'abc', 'https://evil.invalid/file/qwe', cdn+'xyz'])
+        lookup.side_effect = [{}, {'data': {'product_base': bee}}]
+        result = resolve(667).json()
+        lookup.assert_called_with('https://apiv3.beecost.vn/product/detail?product_base_id=1__667__555', 5)
+        self.assertEqual(result['gallery'], [cdn+'abc', cdn+'xyz'])
+        self.assertEqual(result['description'], 'Đèn bàn')
+        download.assert_not_called()
+        bee.update(product_base_id='1__668__555', product_id_platform=668, shop_id_platform=999)
+        lookup.side_effect = [dict(pid='1__668__555', platform=1, name='Bad', thumb='https://invalid.com/test'),
+                              {'data': {'product_base': bee}}]
+        self.assertEqual(resolve(668).status_code, 404)
+        download.assert_called_once_with('https://shopee.vn/product/555/668', 2000000)
+
+    @patch.dict(os.environ, HOTRADAR_ORIGIN='http://127.0.0.1:8787')
+    @patch('shopee_video.requests.Session')
+    @patch('shopee_video.requests.get')
+    def test_shopee_blocked_public_page(self, fetch, session):
+        response = session.return_value.__enter__.return_value.get.return_value.__enter__.return_value
+        response.status_code = 200
+        response.iter_content.side_effect = [[b'bad json'], [b'x' * 2_000_001]]
+        fetch.return_value.__enter__.return_value.status_code = 403
+        headers = {'Authorization': 'Bearer ' + app.CFG.api_key}
+        result = TestClient(app.app).post('/v1/affiliate/shopee/resolve', headers=headers,
+                                          json={'url': 'https://shopee.vn/product/555/669'})
+        self.assertEqual(result.status_code, 404)
+        self.assertEqual(response.iter_content.call_count, 2)
+
     def test_shopee_public_metadata(self):
         client = TestClient(app.app)
         headers = {'Authorization': 'Bearer ' + app.CFG.api_key}
