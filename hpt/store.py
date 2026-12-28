@@ -175,7 +175,10 @@ class Store:
                 (pid, row.get("platform"), row.get("title"), row.get("shop"),
                  row.get("currency"), row.get("country"), row.get("category"),
                  row.get("image"), row.get("url"), row.get("first_seen"), ts))
-            payload = json.dumps({c: row.get(c) for c in COLUMNS}, ensure_ascii=False,
+            snapshot = {c: row.get(c) for c in COLUMNS}
+            if row.get('gallery'):
+                snapshot['gallery'] = row['gallery']
+            payload = json.dumps(snapshot, ensure_ascii=False,
                                  default=str)
             self.conn.execute(
                 "INSERT INTO snapshots(run_id, product_id, ts, sold, price, rating, reviews,"

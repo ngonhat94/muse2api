@@ -712,6 +712,25 @@ class AffiliateService:
             finally:
                 store.close()
 
+    def shopee_media(self, owner: str, product_id: str) -> dict:
+        if not re.fullmatch(r'shopee:[0-9]{1,19}-[0-9]{1,19}', product_id):
+            raise HTTPException(422, 'Mã Shopee không hợp lệ')
+        from hpt.sources.shopee import gallery
+        with self.meta_lock:
+            store = HotStore(str(self._db_path(owner)))
+            try:
+                history = store.history(product_id, limit=20)
+                if not history:
+                    raise HTTPException(404, 'Chưa nhập sản phẩm Shopee')
+                rows = [json.loads(snapshot['data']) for snapshot in history]
+                result = self._serialize_row(rows[0], self._load_notes(owner))
+                images = [image for row in rows for image in gallery({'image': row.get('image'), 'images': row.get('gallery')})]
+                result['gallery'] = list(dict.fromkeys(images))[:10]
+                result['video_url'] = next((row['video_url'] for row in rows if row.get('video_url')), '')
+                return result
+            finally:
+                store.close()
+
     def get_product_image_url(self, owner: str, product_id: str) -> str:
         with self.meta_lock:
             store = HotStore(str(self._db_path(owner)))

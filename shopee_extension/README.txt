@@ -18,3 +18,13 @@ CÁCH SỬ DỤNG:
 5. Bấm "Gửi về Muse Studio" (hoặc bật "Tự động gửi ngay khi đang lướt Shopee").
 6. Mở lại https://muse.dntrip.xyz -> Affiliate & UGC để xem danh sách đã chấm
    điểm Hot và bấm "Tạo video UGC".
+
+SHOPEE LINK TO VIDEO (cần phiên bản hỗ trợ trên cả ứng dụng và máy chủ):
+1. Trong Affiliate & UGC, dán link đầy đủ https://shopee.vn/product/.../...
+   rồi bấm "Lấy sản phẩm". Nếu thiếu dữ liệu, mở trang chi tiết, gửi lại
+   bằng tiện ích với cùng tài khoản hoặc nhập thông tin và chọn ảnh thủ công.
+2. Chỉ dùng ảnh và clip có quyền quảng cáo. Kiểm tra thông tin, chọn 1–3 ảnh,
+   chọn phong cách và duyệt lời thoại. Nên thử một video trước khi tạo hàng loạt.
+3. Giữ trang mở đến khi xuất xong. Máy chủ cần FFmpeg có libass và libx264.
+   Clip shop tùy chọn chỉ được chèn khi xuất MP4, không dùng âm thanh shop.
+   Xem lại bản xuất trước khi đăng: phụ đề chia theo số từ, không căn theo giọng.

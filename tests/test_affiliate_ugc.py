@@ -23,6 +23,54 @@ from affiliate_ugc import UgcPlanRequest, fallback_ugc_plan, parse_ai_ugc_plan, 
 
 
 class AffiliateUgcTests(unittest.TestCase):
+    def test_shopee_link_gallery_and_export_access(self):
+        client = TestClient(app.app)
+        admin = {'Authorization': 'Bearer ' + app.CFG.api_key}
+        user = client.post('/admin/users', headers=admin, json={'label': 'Gallery test'}).json()
+        headers = {'Authorization': 'Bearer ' + user['api_key']}
+        endpoint = '/v1/affiliate/shopee/'
+        link = {'url': 'https://shopee.vn/Den-LED-i.123.456?tracking=discard'}
+        self.assertEqual(client.post(endpoint+'resolve', json=link).status_code, 401)
+        self.assertEqual(client.post(endpoint+'resolve', headers=headers, json={'url':'https://shopee.vn.evil.com/product/1/2'}).status_code,422)
+        clip = 'https://down-tx-vn.vod.susercontent.com/api/v4/clip.mp4'
+        item = dict(shopid=123,itemid=456,name='Đèn LED',image='abc',images=['abc','def','https://invalid.com/test'],
+                    video_info_list=[{'formats':[{'url':clip}]}])
+        response = client.post('/v1/affiliate/products/import-shopee',headers=headers,json={'content':json.dumps(item)})
+        self.assertEqual(response.status_code,200,response.text)
+        with patch('shopee_video.download',return_value=b'<html></html>') as fetch:
+            resolved = client.post(endpoint+'resolve',headers=headers,json=link).json()
+            fetch.assert_not_called()
+            self.assertEqual(resolved['gallery'],['https://cf.shopee.vn/file/abc','https://cf.shopee.vn/file/def'])
+            self.assertEqual(resolved['video_url'],clip)
+            self.assertEqual(client.post(endpoint+'resolve',headers=admin,json=link).status_code,404)
+            fetch.assert_called_once_with('https://shopee.vn/product/123/456',2000000)
+        params = {'product_id':resolved['product_id'],'image':resolved['gallery'][0]}
+        self.assertEqual(client.get(endpoint+'image',headers=admin,params=params).status_code,404)
+        with patch('app.fetch_safe_product_image',return_value=(b'abc','image/png')):
+            self.assertEqual(client.get(endpoint+'image',headers=headers,params=params).content,b'abc')
+            params['image']='https://example.com/abc'
+            self.assertEqual(client.get(endpoint+'image',headers=headers,params=params).status_code,404)
+        export = {'task_id':'not-owned','dialogue':'Xin chào','rights_confirmed':False}
+        self.assertEqual(client.post(endpoint+'export',headers=headers,json=export).status_code,422)
+        export['rights_confirmed']=True
+        self.assertEqual(client.post(endpoint+'export',headers=headers,json=export).status_code,404)
+        export.update(task_id='owned', clip_product=resolved['product_id'], clip_url=clip + '.old')
+        with patch('app.get_video_content') as source, patch('app.render_export', return_value=b'mp4') as render:
+            self.assertEqual(client.post(endpoint+'export', headers=headers, json=export).status_code, 409)
+            render.assert_not_called()
+            export['clip_url'] = clip
+            self.assertEqual(client.post(endpoint+'export', headers=headers, json=export).content, b'mp4')
+            render.assert_called_once_with(source.return_value.path, export['dialogue'], clip)
+
+    def test_shopee_public_metadata(self):
+        client = TestClient(app.app)
+        headers = {'Authorization': 'Bearer ' + app.CFG.api_key}
+        page = b'<script type="application/ld+json">{"@type":"Product","name":"Demo","image":"https://cf.shopee.vn/file/test","offers":{"price":120000}}</script>'
+        with patch('shopee_video.download',return_value=page):
+            result = client.post('/v1/affiliate/shopee/resolve',headers=headers,json={'url':'https://shopee.vn/product/222/444'})
+            self.assertEqual(result.status_code,200,result.text)
+            self.assertEqual(result.json()['price'],120000)
+
     def test_household_demonstration(self):
         req = UgcPlanRequest(product_name='Nồi chiên không dầu', product_description='Shop: ABC\nNướng bánh; Hâm nóng')
         self.assertIn('first hand action', ugc_dialogue_brief(req))

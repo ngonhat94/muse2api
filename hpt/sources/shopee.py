@@ -115,6 +115,35 @@ def _product_description(node):
             best = re.sub(r'\s+\S*$', '', best[:1800])
     return best.strip()
 
+def gallery(node):
+    images = node.get('images')
+    files = [node.get('image'), *(images[:12] if isinstance(images, list) else [])]
+    urls = []
+    for value in files:
+        if not isinstance(value, str):
+            continue
+        key = re.fullmatch(r'(?:https://(?:cf\.shopee\.vn|down-vn\.img\.susercontent\.com)/file/)?([\w.-]{3,180})', value, re.ASCII)
+        if key and CDN + key[1] not in urls:
+            urls.append(CDN + key[1])
+    return urls[:10]
+
+
+def shop_clip(node):
+    for field in ('video_info_list', 'videos', 'video_info'):
+        videos = node.get(field)
+        for video in videos if isinstance(videos, list) else [videos]:
+            if not isinstance(video, dict):
+                continue
+            formats = video.get('formats')
+            for entry in [video, *(formats if isinstance(formats, list) else [])]:
+                url = entry.get('url') if isinstance(entry, dict) else None
+                if isinstance(url, str) and re.fullmatch(
+                    r'https://(?:[a-z0-9-]+\.)+vod\.susercontent\.com/[\w./-]{1,500}\.mp4', url, re.ASCII
+                ):
+                    return url
+    return ''
+
+
 def _map_item(item_id, shop_id, node, rank=None, keyword=None, category=None):
     rating_block = node.get("item_rating") or {}
     rating = to_float(first_key(node, "rating_star") or rating_block.get("rating_star"))
@@ -154,7 +183,8 @@ def _map_item(item_id, shop_id, node, rank=None, keyword=None, category=None):
         "image": image,
         "url": f"{BASE}/product/{shop_id}/{item_id}" if shop_id else f"{BASE}/product/{item_id}",
         "landing_page": "",
-        "video_url": "",
+        "gallery": gallery(node),
+        "video_url": shop_clip(node),
         "ads_count": None,
         "ads_ctr": None,
         "ads_likes": None,

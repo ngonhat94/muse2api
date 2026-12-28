@@ -88,6 +88,8 @@ def merge_duplicates(rows, platform: str):
             continue
         if platform == 'shopee' and len(row.get('description') or '') > len(cur.get('description') or ''):
             cur['description'] = row['description']
+        if platform == 'shopee' and len(row.get('gallery') or []) > len(cur.get('gallery') or []):
+            cur['gallery'] = row['gallery']
         for field in ("sold", "reviews"):
             a, b = cur.get(field), row.get(field)
             if a is None:
